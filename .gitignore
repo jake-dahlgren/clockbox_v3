@@ -1,0 +1,49 @@
+# ESP-IDF / CMake build output
+/build/
+/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+# ESP-IDF local configuration and generated dependencies
+/sdkconfig
+/sdkconfig.old
+/managed_components/
+/dependencies.lock
+
+# Vendored third-party components fetched out of band
+# (mrcodetastic/ESP32-HUB75-MatrixPanel-DMA, MIT). Drop the upstream
+# source tree into components/ESP32-HUB75-MatrixPanel-DMA/ before
+# building -- see README.md.
+/components/ESP32-HUB75-MatrixPanel-DMA/
+
+# Firmware images, maps, and flash dumps outside build directories
+*.elf
+*.map
+*.hex
+*.uf2
+*_dump*.bin
+full_dump*.bin
+flash_dump*.bin
+
+# Archived Arduino build output
+clockbox_v2/**/build/
+clockbox_v2/**/.pio/
+
+# Python cache files used by ESP-IDF tooling
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Editor, OS, and temporary files
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak

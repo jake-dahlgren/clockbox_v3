@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+//
+// Clockbox v3 - ESP-IDF main entry point.
+//
+// This is the ESP-IDF port of the original Arduino sketch (clockbox_v2.ino).
+// Functionality mapping:
+//
+//   Arduino sketch                          ESP-IDF module
+//   --------------                          --------------
+//   WiFi.begin/reconnect                    wifi_sta.c
+//   configTime + getLocalTime               time_sync.c (SNTP)
+//   HTTPClient + ArduinoJson (weather)      weather.c   (esp_http_client + cJSON)
+//   pinMode / digitalRead buttons           buttons.c
+//   tone(PIEZO, ...)                        piezo.c     (LEDC PWM)
+//   Adafruit_Protomatter display            display.c   (STUB - see file)
+//   WebServer + Update.h (OTA)              web_ota.c   (esp_http_server + esp_ota_ops)
+//   RTCx I2C RTC                            NOT YET PORTED - SNTP-only for now
+//
+
+#include "app_state.h"
+#include "board_pins.h"
+#include "buttons.h"
+#include "display.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+#include "piezo.h"
+#include "time_sync.h"
+#include "weather.h"
+#include "web_ota.h"
+#include "wifi_sta.h"
+
+static const char *TAG = "main";
+
+clockbox_state_t g_state;
+
+// One-shot task that polls periodic work items (weather refresh, etc.)
+// so that we don't block app_main forever and can use vTaskDelay cleanly.
+static void periodic_task(void *arg)
+{
+    (void)arg;
+    int last_minute = -1;
+    int last_ten_minutes = -1;
+
+    // First weather attempt as soon as wifi+time are up.
+    for (int i = 0; i < 60 && !(g_state.wifi_connected && time_sync_ready()); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (g_state.wifi_connected) {
+        weather_update();
+    }
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        struct tm tm;
+        if (!time_sync_localtime(&tm)) continue;
+
+        if (tm.tm_min != last_minute) {
+            last_minute = tm.tm_min;
+            // Per-minute work hook (currently nothing - matches v2 minor tasks)
+        }
+        if ((tm.tm_min / 10) != last_ten_minutes) {
+            last_ten_minutes = tm.tm_min / 10;
+            if (g_state.wifi_connected) {
+                weather_update();
+            }
+        }
+    }
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "clockbox v3 starting");
+
+    // NVS is required by esp_wifi.
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+
+    // Display before anything else so the user gets visible feedback.
+    display_init();
+    display_start_task();
+
+    buttons_init();
+    bool wifi_debug = buttons_boot_button_pressed();
+    if (wifi_debug) {
+        ESP_LOGW(TAG, "BUTTON_FOUR held at boot - entering wifi-debug wait");
+    }
+    buttons_start_task();
+
+    piezo_init();
+
+    // Best-effort wifi bring-up. In debug mode we block until connected,
+    // otherwise we time-bound the initial attempt so the clock face still
+    // comes up offline (RTC fallback - TODO).
+    uint32_t wifi_timeout_ms = wifi_debug ? portMAX_DELAY : 15000;
+    wifi_sta_start(wifi_timeout_ms);
+
+    if (g_state.wifi_connected) {
+        time_sync_start();
+        web_ota_start();
+    } else {
+        ESP_LOGW(TAG, "no wifi - running offline; web OTA disabled");
+    }
+
+    // Boot beep mirrors the v2 behavior (longer in debug mode).
+    if (wifi_debug) {
+        for (int i = 0; i < 3; ++i) { piezo_tone(1000, 150); vTaskDelay(pdMS_TO_TICKS(100)); }
+    } else {
+        piezo_tone(1000, 100);
+    }
+
+    xTaskCreate(periodic_task, "periodic", 4096, NULL, 4, NULL);
+
+    ESP_LOGI(TAG, "init done; free heap = %u bytes",
+             (unsigned)esp_get_free_heap_size());
+}

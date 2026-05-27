@@ -1,0 +1,47 @@
+menu "Clockbox Configuration"
+
+    config CLOCKBOX_WIFI_SSID
+        string "WiFi SSID"
+        default "ssid"
+        help
+            SSID of the WiFi network the clockbox should join.
+
+    config CLOCKBOX_WIFI_PASSWORD
+        string "WiFi Password"
+        default "password"
+        help
+            WPA2 password for the WiFi network.
+
+    config CLOCKBOX_HOSTNAME
+        string "mDNS hostname"
+        default "clockbox"
+        help
+            Hostname advertised via mDNS (clockbox -> clockbox.local).
+
+    config CLOCKBOX_OWM_LOCATION
+        string "OpenWeatherMap location query"
+        default "Milwaukee,WI,US"
+
+    config CLOCKBOX_OWM_API_KEY
+        string "OpenWeatherMap API key"
+        default ""
+
+    config CLOCKBOX_GMT_OFFSET_SEC
+        int "GMT offset in seconds"
+        default -21600
+        help
+            Default is -6h (US Central Standard Time).
+
+    config CLOCKBOX_DST_OFFSET_SEC
+        int "Daylight savings offset in seconds"
+        default 3600
+
+    config CLOCKBOX_OTA_USERNAME
+        string "Web OTA username"
+        default "admin"
+
+    config CLOCKBOX_OTA_PASSWORD
+        string "Web OTA password"
+        default "update"
+
+endmenu

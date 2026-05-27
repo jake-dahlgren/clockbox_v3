@@ -1,0 +1,14 @@
+## IDF Component Manager Manifest File
+##
+## Dependencies are auto-installed by idf.py into managed_components/.
+dependencies:
+  idf:
+    version: ">=5.5.0"
+
+  # mdns was moved out of the IDF core and is now distributed as a
+  # managed component. cJSON is still bundled with IDF 5.5 (component
+  # name "json") and is added via PRIV_REQUIRES in main/CMakeLists.txt.
+  espressif/mdns: "^1.8.0"
+
+  # HUB75 LED matrix driver is now provided locally under components/
+  # (mrcodetastic/ESP32-HUB75-MatrixPanel-DMA, MIT).

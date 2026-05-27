@@ -1,0 +1,32 @@
+idf_component_register(
+    SRCS
+        "clockbox_main.c"
+        "wifi_sta.c"
+        "time_sync.c"
+        "weather.c"
+        "buttons.c"
+        "piezo.c"
+        "display.c"
+        "display_panel.cpp"
+        "gfx_text.c"
+        "web_ota.c"
+    INCLUDE_DIRS
+        "."
+    PRIV_REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp_http_server
+        esp_https_ota
+        app_update
+        esp_partition
+        lwip
+        driver
+        esp_driver_gpio
+        esp_driver_ledc
+        esp_timer
+        json
+        ESP32-HUB75-MatrixPanel-DMA
+)
