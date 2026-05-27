@@ -12,6 +12,8 @@
 
 static const char *TAG = "time";
 static bool s_ready = false;
+static bool s_sntp_started = false;
+static time_sync_cb_t s_user_cb = NULL;
 
 static void on_sync(struct timeval *tv)
 {
@@ -19,23 +21,37 @@ static void on_sync(struct timeval *tv)
     s_ready = true;
     g_state.ntp_synced = true;
     ESP_LOGI(TAG, "SNTP synced");
+    if (s_user_cb) {
+        s_user_cb();
+    }
+}
+
+void time_sync_apply_tz(void)
+{
+    // POSIX TZ string (e.g. "CST6CDT,M3.2.0,M11.1.0") encodes the standard
+    // offset and the DST switchover rules, so localtime() handles DST for
+    // us without any per-year reconfiguration.
+    setenv("TZ", CONFIG_CLOCKBOX_POSIX_TZ, 1);
+    tzset();
+    ESP_LOGI(TAG, "TZ=%s", CONFIG_CLOCKBOX_POSIX_TZ);
+}
+
+void time_sync_set_callback(time_sync_cb_t cb)
+{
+    s_user_cb = cb;
 }
 
 void time_sync_start(void)
 {
-    // Build POSIX TZ string: e.g. "CST6CDT,M3.2.0,M11.1.0"
-    // The original clockbox used fixed offsets; we honor those rather than
-    // computing real DST rules. setenv works with hours -> simple offset TZ.
-    int gmt_hours = -CONFIG_CLOCKBOX_GMT_OFFSET_SEC / 3600;  // POSIX sign flip
-    char tz[32];
-    snprintf(tz, sizeof(tz), "UTC%+d", gmt_hours);
-    setenv("TZ", tz, 1);
-    tzset();
-
+    if (s_sntp_started) {
+        return;
+    }
+    time_sync_apply_tz();
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "pool.ntp.org");
     sntp_set_time_sync_notification_cb(on_sync);
     esp_sntp_init();
+    s_sntp_started = true;
 }
 
 bool time_sync_ready(void) { return s_ready; }

@@ -168,7 +168,7 @@ void display_render(void)
             { 0, g_state.wifi_connected },
             { 1, g_state.weather_ok },
             { 2, g_state.ntp_synced },
-            { 3, g_state.rtc_present },
+            { 3, g_state.rtc_updated },
             { 4, g_state.ota_ready },
         };
         for (int i = 0; i < 5; i++) {

@@ -10,6 +10,7 @@ idf_component_register(
         "display_panel.cpp"
         "gfx_text.c"
         "web_ota.c"
+        "rtc.c"
     INCLUDE_DIRS
         "."
     PRIV_REQUIRES
@@ -25,6 +26,7 @@ idf_component_register(
         lwip
         driver
         esp_driver_gpio
+        esp_driver_i2c
         esp_driver_ledc
         esp_timer
         json

@@ -27,6 +27,7 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "piezo.h"
+#include "rtc.h"
 #include "time_sync.h"
 #include "weather.h"
 #include "web_ota.h"
@@ -35,6 +36,12 @@
 static const char *TAG = "main";
 
 clockbox_state_t g_state;
+
+// Push fresh wall time into the RTC after every successful SNTP sync.
+static void on_sntp_sync(void)
+{
+    ext_rtc_write_from_system();
+}
 
 // One-shot task that polls periodic work items (weather refresh, etc.)
 // so that we don't block app_main forever and can use vTaskDelay cleanly.
@@ -94,6 +101,15 @@ void app_main(void)
 
     piezo_init();
 
+    // Apply the POSIX TZ before any time source seeds the clock, so the
+    // very first display refresh is already in local time.
+    time_sync_apply_tz();
+
+    // RTC (optional). If present and battery-backed, seeds the system
+    // clock immediately so the clock face works before/without WiFi.
+    ext_rtc_init();
+    time_sync_set_callback(on_sntp_sync);
+
     // Best-effort wifi bring-up. In debug mode we block until connected,
     // otherwise we time-bound the initial attempt so the clock face still
     // comes up offline (RTC fallback - TODO).
@@ -104,7 +120,8 @@ void app_main(void)
         time_sync_start();
         web_ota_start();
     } else {
-        ESP_LOGW(TAG, "no wifi - running offline; web OTA disabled");
+        ESP_LOGW(TAG, "no wifi - running offline; web OTA disabled%s",
+                 g_state.rtc_present ? " (clock served from RTC)" : "");
     }
 
     // Boot beep mirrors the v2 behavior (longer in debug mode).

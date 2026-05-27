@@ -20,7 +20,7 @@ to ESP-IDF 5.5.
 | Web OTA (HTTP Basic auth, multipart upload, `esp_ota_*`) | done |
 | `/colorPicker` endpoint for dynamic display color | done |
 | mDNS (`<hostname>.local`) | done |
-| External I2C RTC fallback (DS3231 / PCF8523) | not yet ported |
+| External I2C RTC fallback (DS3231 / PCF8523) | done |
 
 ## Hardware
 
@@ -29,7 +29,8 @@ to ESP-IDF 5.5.
 - 3 momentary push-buttons (active-low, external pull-ups required - GPIO 34/35/36 are input-only)
 - Passive piezo buzzer
 - Status LED
-- Optional I2C RTC (DS3231 / PCF8523) - pins reserved, driver not yet ported
+- Optional I2C RTC (DS3231 / PCF8523) - autoprobed at boot, seeds the system
+  clock before WiFi/SNTP and is refreshed from SNTP whenever a sync occurs
 
 ### Pin map
 
@@ -67,7 +68,8 @@ main/
   board_pins.h          GPIO map for the custom PCB
   colors.h              RGB565 helpers, status / time / weather palettes
   wifi_sta.[ch]         STA bring-up, reconnect, WIFI_PS_NONE
-  time_sync.[ch]        SNTP
+  time_sync.[ch]        SNTP + POSIX TZ
+  rtc.[ch]              External I2C RTC backup (DS3231 / PCF8523)
   weather.[ch]          OpenWeatherMap HTTP + cJSON
   buttons.[ch]          debounced edge-triggered handlers
   piezo.[ch]            LEDC tone
@@ -118,7 +120,10 @@ All site-specific settings live under `Clockbox Configuration` in
 - `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`)
 - `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`)
 - `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>)
-- `CLOCKBOX_GMT_OFFSET_SEC` / `CLOCKBOX_DST_OFFSET_SEC`
+- `CLOCKBOX_POSIX_TZ` (POSIX TZ string - default `CST6CDT,M3.2.0,M11.1.0`
+  for US Central with DST; see
+  [nayarsystems/posix_tz_db](https://github.com/nayarsystems/posix_tz_db) for
+  ready-made strings for any region - DST transitions are handled by libc)
 - `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD`
 
 ## Runtime
@@ -172,10 +177,10 @@ When enabled, the leftmost column of the display shows five status pixels:
 
 ## Next steps
 
-1. **RTC fallback.** Re-add the I2C RTC so the clock face still works without
-   WiFi. SDA/SCL pins are reserved in `board_pins.h`.
-2. **HTTPS weather call** using `esp_crt_bundle` once everything else is
+1. **HTTPS weather call** using `esp_crt_bundle` once everything else is
    stable.
+2. **Automatic TZ lookup** (e.g. from `ip-api.com`) so a brand-new board
+   picks up the correct POSIX TZ without menuconfig.
 
 ## License
 

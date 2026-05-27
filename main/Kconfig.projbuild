@@ -26,15 +26,26 @@ menu "Clockbox Configuration"
         string "OpenWeatherMap API key"
         default ""
 
-    config CLOCKBOX_GMT_OFFSET_SEC
-        int "GMT offset in seconds"
-        default -21600
+    config CLOCKBOX_POSIX_TZ
+        string "POSIX TZ string"
+        default "CST6CDT,M3.2.0,M11.1.0"
         help
-            Default is -6h (US Central Standard Time).
+            POSIX timezone string (same format as the TZ environment
+            variable). Encodes both the standard offset and the DST rules
+            for the region, so daylight savings transitions happen
+            automatically without per-year reconfiguration.
 
-    config CLOCKBOX_DST_OFFSET_SEC
-        int "Daylight savings offset in seconds"
-        default 3600
+            Examples:
+              US Eastern   : EST5EDT,M3.2.0,M11.1.0
+              US Central   : CST6CDT,M3.2.0,M11.1.0
+              US Mountain  : MST7MDT,M3.2.0,M11.1.0
+              US Arizona   : MST7
+              US Pacific   : PST8PDT,M3.2.0,M11.1.0
+              UK           : GMT0BST,M3.5.0/1,M10.5.0
+              Central Eur. : CET-1CEST,M3.5.0,M10.5.0/3
+              Japan        : JST-9
+
+            Full list: https://github.com/nayarsystems/posix_tz_db
 
     config CLOCKBOX_OTA_USERNAME
         string "Web OTA username"
