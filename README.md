@@ -15,10 +15,15 @@ to ESP-IDF 5.5.
 | SNTP time sync (`pool.ntp.org`) | done |
 | OpenWeatherMap fetch + JSON parse + scrolling text | done |
 | HUB75 64x32 LED matrix rendering (Adafruit-GFX font format) | done |
-| Three user buttons (brightness / status LEDs / weather toggle) | done |
-| Piezo boot beep (LEDC PWM) | done |
+| Three display modes: time+weather / time only / time+date | done |
+| Three user buttons (brightness / status LEDs / mode cycle) | done |
+| Up to 7 weekly alarms with per-DOW schedule and scrolling message | done |
+| Up to 4 saved color / mode presets, one-click apply | done |
+| Single-page web UI (JSON API) for all runtime configuration | done |
+| Runtime-configurable OWM city/state and US time zone | done |
+| Settings persisted in NVS with 5s debounce (limits flash wear) | done |
+| Piezo boot beep + alarm chirp (LEDC PWM) | done |
 | Web OTA (HTTP Basic auth, multipart upload, `esp_ota_*`) | done |
-| `/colorPicker` endpoint for dynamic display color | done |
 | mDNS (`<hostname>.local`) | done |
 | External I2C RTC fallback (DS3231 / PCF8523) | done |
 
@@ -64,21 +69,24 @@ main/
   Kconfig.projbuild     WiFi creds, OWM API key, hostname, OTA login, TZ
   idf_component.yml     managed-component manifest (mdns)
   clockbox_main.c       app_main + 1 Hz periodic task
-  app_state.h           shared runtime state
+  app_state.h           shared runtime state (display_mode, alarm flags, ...)
   board_pins.h          GPIO map for the custom PCB
   colors.h              RGB565 helpers, status / time / weather palettes
+  settings.[ch]         NVS-backed config blob (CRC32, versioned, debounced)
+  alarms.[ch]           1 Hz scheduler, piezo chirp, dismiss API
   wifi_sta.[ch]         STA bring-up, reconnect, WIFI_PS_NONE
-  time_sync.[ch]        SNTP + POSIX TZ
+  time_sync.[ch]        SNTP + POSIX TZ (live-reapply for runtime TZ change)
   rtc.[ch]              External I2C RTC backup (DS3231 / PCF8523)
-  weather.[ch]          OpenWeatherMap HTTP + cJSON
-  buttons.[ch]          debounced edge-triggered handlers
+  weather.[ch]          OpenWeatherMap HTTP + cJSON (reads city/state from settings)
+  buttons.[ch]          debounced edge-triggered handlers, alarm dismiss
   piezo.[ch]            LEDC tone
-  display.[ch]          render loop (pinned to core 1)
+  display.[ch]          render loop (pinned to core 1); mode switch + alarm overlay
   display_panel.[h/cpp] thin C wrapper over the HUB75-DMA driver
   gfx_font.h            Adafruit_GFX-compatible glyph structs (header-only)
   gfx_text.[ch]         1bpp glyph rasterizer
-  fonts/                FreeSansBold12pt7b, FreeSans9pt7b_mod
-  web_ota.[ch]          mDNS + login / upload / color-picker pages
+  fonts/                FreeSansBold12pt7b, FreeSans9pt7b_mod, Picopixel (date)
+  web_ota.[ch]          mDNS + SPA serving + JSON config API + OTA upload
+  www/                  index.html / app.css / app.js (embedded via EMBED_TXTFILES)
 components/
   ESP32-HUB75-MatrixPanel-DMA/   vendored, gitignored (see Build below)
 ```
@@ -113,39 +121,94 @@ effect.
 
 ### Configuration
 
-All site-specific settings live under `Clockbox Configuration` in
-`menuconfig` (see [main/Kconfig.projbuild](main/Kconfig.projbuild)):
+The `Clockbox Configuration` menu in `menuconfig`
+(see [main/Kconfig.projbuild](main/Kconfig.projbuild)) provides the
+**compile-time defaults**. After first boot, the device-side persistent
+store (NVS) takes over for most fields; edit them live from the web UI
+at `http://<hostname>.local/`. The Kconfig values are only re-read if
+the NVS blob is missing or fails its CRC check (e.g. first flash, or
+after `idf.py erase-flash`).
 
-- `CLOCKBOX_WIFI_SSID` / `CLOCKBOX_WIFI_PASSWORD`
-- `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`)
-- `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`)
-- `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>)
-- `CLOCKBOX_POSIX_TZ` (POSIX TZ string - default `CST6CDT,M3.2.0,M11.1.0`
-  for US Central with DST; see
-  [nayarsystems/posix_tz_db](https://github.com/nayarsystems/posix_tz_db) for
-  ready-made strings for any region - DST transitions are handled by libc)
-- `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD`
+- `CLOCKBOX_WIFI_SSID` / `CLOCKBOX_WIFI_PASSWORD` &mdash; compile-time only
+- `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`) &mdash; compile-time only
+- `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>) &mdash; compile-time only
+- `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`) &mdash; **default**;
+  city and state are editable at runtime (US country assumed)
+- `CLOCKBOX_POSIX_TZ` (default `CST6CDT,M3.2.0,M11.1.0` for US Central) &mdash;
+  **default**; the web UI picks from a US zone table at runtime and re-applies
+  immediately without reboot. DST transitions are handled by libc.
+- `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD` &mdash; compile-time only
+
+Display mode, brightness, dynamic color, status-LED visibility, alarms
+and presets are stored entirely in NVS (no Kconfig knob).
 
 ## Runtime
 
+### Display modes
+
+Three layouts, switched via the web UI or by cycling Button TWO:
+
+| Mode | Top row | Bottom row |
+| ---- | ------- | ---------- |
+| Time + weather (default) | `12:34` (FreeSansBold 12pt) | Scrolling weather (FreeSans 9pt) |
+| Time only                | `12:34` centered vertically  | (blank) |
+| Time + date              | `12:34`                       | `Wed May 27` static, centered (Picopixel) |
+
+The last mode is persisted to NVS and restored on the next boot.
+
+### Alarms
+
+Up to **7** independent alarms, each with:
+
+- Enable/disable toggle
+- Hour and minute
+- 7-bit weekday mask (any subset of Sun&hellip;Sat)
+- Optional scrolling message (max 64 characters)
+
+When an alarm fires, the display switches to a full-width red scroll of
+the alarm message and the piezo emits a two-tone chirp until
+**any** button is pressed (which dismisses without triggering that
+button's normal action) or 5 minutes elapse. The same alarm never
+re-fires within the same wall-clock minute.
+
+### Presets
+
+Up to **4** presets save a name, color, display mode,
+status-LED visibility, and brightness. Apply a preset from the web UI
+with one click. Any subsequent manual change (button or web) clears the
+"active preset" indicator.
+
 ### Buttons
 
-| Button | Action |
-| ------ | ------ |
-| TWO   | Toggle the scrolling weather text |
-| THREE | Toggle the status-LED column (top-left 5 pixels) |
-| FOUR  | Cycle display brightness (1-5) |
+| Button | Normal action | While an alarm is firing |
+| ------ | -------------- | ------------------------ |
+| TWO   | Cycle display mode: time+weather -> time+date -> time only | Dismiss alarm |
+| THREE | Toggle the status-LED column (top-left 5 pixels) | Dismiss alarm |
+| FOUR  | Cycle display brightness (1-5) | Dismiss alarm |
 
-### Web endpoints
+Button changes are coalesced and written to NVS 5 seconds after the
+last press to reduce flash wear.
 
-Reachable at `http://<hostname>.local/` once WiFi is up:
+### Web UI
 
-| Path | Purpose |
-| ---- | ------- |
-| `/`            | Login page (HTTP Basic) |
-| `/serverIndex` | OTA firmware upload form |
-| `/update`      | `POST` multipart binary handler |
-| `/colorPicker` | Pick the dynamic display color (brightness level 5) |
+Reachable at `http://<hostname>.local/` once WiFi is up. A single-page
+app (embedded in firmware via `EMBED_TXTFILES`) provides tabs for
+Display, Alarms, Presets, Location and Firmware. All JSON endpoints are
+open on the LAN; only the firmware-upload endpoints require HTTP Basic
+auth.
+
+| Path | Method | Purpose |
+| ---- | ------ | ------- |
+| `/`                | GET  | Single-page UI |
+| `/app.css`, `/app.js` | GET | SPA assets (embedded) |
+| `/api/status`      | GET  | Live runtime flags, current time, mode, alarm state |
+| `/api/settings`    | GET / POST | Full persisted settings; POST does a partial merge |
+| `/api/alarms`      | GET / POST | Array of 7 alarms |
+| `/api/presets`     | GET / POST | Array of 4 presets |
+| `/api/preset/apply?n=N` | POST | Apply preset N (0..3) to live state |
+| `/api/tz_list`     | GET  | Hardcoded US time-zone table |
+| `/serverIndex`     | GET  | Firmware upload form (HTTP Basic auth) |
+| `/update`          | POST | OTA upload (HTTP Basic auth) |
 
 ### Status LEDs
 
@@ -174,6 +237,20 @@ When enabled, the leftmost column of the display shows five status pixels:
   BCM planes short enough to be jitter-free under draw load.
 - Weather scroll uses `esp_timer_get_time()` so position is a function of
   wall time, not frame count - smooth even if a frame runs late.
+
+## Notes on persistence
+
+- A single versioned blob (`clockbox_settings_t`, see
+  [main/settings.h](main/settings.h)) holds all runtime-configurable state,
+  stored in NVS namespace `cbox` under key `cfg` and guarded by a CRC32.
+- Writes are debounced: any code path that mutates a field calls
+  `settings_mark_dirty()`; a low-priority task flushes to flash 5 seconds
+  after the last mutation, and only if the bytes actually differ from
+  what is already on disk. Rapid button presses or web-UI edits coalesce
+  into a single NVS write.
+- On bad magic / version / size / CRC the loader regenerates defaults from
+  the Kconfig values - that is the only time the compile-time defaults
+  are consulted at runtime.
 
 ## Next steps
 
