@@ -24,6 +24,7 @@
   <button data-tab="alarms">Alarms</button>
   <button data-tab="presets">Presets</button>
   <button data-tab="location">Location</button>
+  <button data-tab="wifi">WiFi</button>
   <button data-tab="firmware">Firmware</button>
 </nav>
 <main>
@@ -81,6 +82,24 @@
   <label>Time zone <select id="tz_id"></select></label>
   <button id="save_location">Save</button>
   <span class="saved" id="saved_location"></span>
+</section>
+
+<section id="tab-wifi" class="tab hidden">
+  <h2>WiFi Networks</h2>
+  <p class="hint">Up to 4 saved networks, tried in slot order. Passwords are
+    never shown; click <em>Change Password</em> to enter a new one. Leave
+    the password input blank to keep the existing password unchanged.</p>
+  <p id="wifi_status" class="hint"></p>
+  <table id="wifi_tbl">
+    <thead>
+      <tr><th>#</th><th>SSID</th><th>Password</th><th>Enabled</th><th></th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <button id="save_wifi">Save</button>
+  <button id="scan_wifi" type="button">Scan</button>
+  <span class="saved" id="saved_wifi"></span>
+  <div id="scan_results" class="hint"></div>
 </section>
 
 <section id="tab-firmware" class="tab hidden">

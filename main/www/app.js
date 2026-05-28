@@ -168,4 +168,92 @@ $('save_location').addEventListener('click', async () => {
   flash('saved_location');
 });
 
+// ----- wifi -----
+async function loadWifi() {
+  const w = await (await fetch('/api/wifi')).json();
+  const st = $('wifi_status');
+  st.textContent = w.ap_mode
+    ? 'AP provisioning mode active (no STA connection).'
+    : (w.active_ssid ? ('Connected to: ' + w.active_ssid) : 'Not connected.');
+  const tb = document.querySelector('#wifi_tbl tbody'); tb.innerHTML = '';
+  (w.networks || []).forEach((n, i) => {
+    const tr = document.createElement('tr');
+    tr.dataset.slot = n.slot;
+    tr.dataset.hasPassword = n.has_password ? '1' : '0';
+    const ssidCell = `<td><input type="text" class="wifi-ssid" maxlength="32" value="${(n.ssid||'').replace(/"/g,'&quot;')}"></td>`;
+    let pwCell;
+    if (n.ssid && n.has_password) {
+      pwCell = `<td>
+        <button type="button" class="wifi-change-pw">Change Password</button>
+        <input type="password" class="wifi-pw hidden" maxlength="64" autocomplete="new-password">
+      </td>`;
+    } else {
+      // Blank slot OR existing entry with no PW set: show the field directly.
+      pwCell = `<td><input type="password" class="wifi-pw" maxlength="64" placeholder="(open network)" autocomplete="new-password"></td>`;
+    }
+    tr.innerHTML = `<td>${i+1}</td>${ssidCell}${pwCell}
+      <td><input type="checkbox" class="wifi-enabled" ${n.in_use?'checked':''}></td>
+      <td><button type="button" class="wifi-forget" ${(!n.ssid)?'disabled':''}>Forget</button></td>`;
+    tb.appendChild(tr);
+  });
+  document.querySelectorAll('.wifi-change-pw').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tr = btn.closest('tr');
+      btn.classList.add('hidden');
+      const inp = tr.querySelector('.wifi-pw');
+      inp.classList.remove('hidden');
+      inp.dataset.touched = '1';
+      inp.focus();
+    });
+  });
+  document.querySelectorAll('.wifi-forget').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const tr = btn.closest('tr');
+      if (!confirm('Forget network "' + tr.querySelector('.wifi-ssid').value + '"?')) return;
+      await fetch('/api/wifi/forget?n=' + tr.dataset.slot, {method:'POST'});
+      loadWifi();
+    });
+  });
+}
+$('save_wifi').addEventListener('click', async () => {
+  const rows = document.querySelectorAll('#wifi_tbl tbody tr');
+  const networks = Array.from(rows).map(tr => {
+    const slot = +tr.dataset.slot;
+    const ssid = tr.querySelector('.wifi-ssid').value.trim();
+    const enabled = tr.querySelector('.wifi-enabled').checked;
+    const pwInput = tr.querySelector('.wifi-pw');
+    const hadPw = tr.dataset.hasPassword === '1';
+    const entry = { slot, ssid, in_use: !!(enabled && ssid) };
+    // Password rules:
+    //  - blank/new slot (hadPw=false): always send what's in the box
+    //    (empty string = open network; non-empty = set PW).
+    //  - existing slot with PW: only send password if the user clicked
+    //    Change Password (input.dataset.touched). Otherwise preserve.
+    const visible = !pwInput.classList.contains('hidden');
+    if (!hadPw || (hadPw && visible && pwInput.dataset.touched)) {
+      entry.password = pwInput.value;
+    }
+    return entry;
+  }).filter(e => e.ssid || (tr => false)); // keep all rows; server handles empties
+  // Only persist rows with a non-empty SSID, or rows that the user
+  // explicitly turned in_use off on (which is implicit since we always
+  // send all 4 rows and the server erases empty+disabled slots).
+  await fetch('/api/wifi', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({networks})});
+  flash('saved_wifi');
+  // Reload so password fields collapse back into "Change Password" form.
+  setTimeout(loadWifi, 500);
+});
+$('scan_wifi').addEventListener('click', async () => {
+  const out = $('scan_results');
+  out.textContent = 'Scanning...';
+  try {
+    const r = await fetch('/api/wifi/scan', {method:'POST'});
+    const j = await r.json();
+    if (!j.results || !j.results.length) { out.textContent = 'No networks found.'; return; }
+    out.innerHTML = '<strong>Visible networks:</strong><br>' +
+      j.results.map(n => `${n.ssid} (${n.rssi} dBm${n.auth ? '' : ', open'})`).join('<br>');
+  } catch (e) { out.textContent = 'Scan failed.'; }
+});
+document.querySelector('nav button[data-tab=wifi]').addEventListener('click', loadWifi);
+
 loadDisplay();

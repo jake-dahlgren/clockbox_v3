@@ -43,6 +43,7 @@
 #include "sdkconfig.h"
 #include "settings.h"
 #include "time_sync.h"
+#include "wifi_sta.h"
 
 static const char *TAG = "web";
 
@@ -55,6 +56,8 @@ extern const char app_css_start[]    asm("_binary_app_css_start");
 extern const char app_css_end[]      asm("_binary_app_css_end");
 extern const char app_js_start[]     asm("_binary_app_js_start");
 extern const char app_js_end[]       asm("_binary_app_js_end");
+extern const char setup_html_start[] asm("_binary_setup_html_start");
+extern const char setup_html_end[]   asm("_binary_setup_html_end");
 
 // ---------------------------------------------------------------------------
 // US time-zone table for the location tab. Compact, hand-curated; covers
@@ -413,6 +416,121 @@ static esp_err_t preset_apply_handler(httpd_req_t *req)
 }
 
 // ---------------------------------------------------------------------------
+// /api/wifi  - list/edit saved networks
+// ---------------------------------------------------------------------------
+
+static esp_err_t wifi_get_handler(httpd_req_t *req)
+{
+    const clockbox_settings_t *c = settings_get();
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "active_ssid", g_state.wifi_active_ssid);
+    cJSON_AddBoolToObject(root, "ap_mode", g_state.wifi_ap_mode);
+    cJSON *arr = cJSON_AddArrayToObject(root, "networks");
+    for (int i = 0; i < CB_NUM_WIFI; ++i) {
+        const cb_wifi_net_t *n = &c->wifi_nets[i];
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "slot", i);
+        cJSON_AddStringToObject(o, "ssid", n->ssid);
+        // Passwords NEVER leave the device. Only report whether one is set.
+        cJSON_AddBoolToObject(o, "has_password", n->password[0] != '\0');
+        cJSON_AddBoolToObject(o, "in_use", n->in_use != 0);
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(req, root);
+}
+
+static esp_err_t wifi_post_handler(httpd_req_t *req)
+{
+    char *body = read_body(req, 4096, NULL);
+    if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json"); return ESP_FAIL; }
+
+    cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "networks");
+    if (!cJSON_IsArray(arr)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "networks");
+        return ESP_FAIL;
+    }
+
+    clockbox_settings_t *s = settings_get_mut();
+    cJSON *item;
+    cJSON_ArrayForEach(item, arr) {
+        int slot;
+        if (!json_get_int(item, "slot", &slot)) continue;
+        if (slot < 0 || slot >= CB_NUM_WIFI) continue;
+        cb_wifi_net_t *n = &s->wifi_nets[slot];
+
+        const cJSON *jssid    = cJSON_GetObjectItemCaseSensitive(item, "ssid");
+        const cJSON *jpw      = cJSON_GetObjectItemCaseSensitive(item, "password");
+        const cJSON *jin_use  = cJSON_GetObjectItemCaseSensitive(item, "in_use");
+
+        // SSID: empty + in_use=false -> erase slot.
+        bool want_in_use = n->in_use != 0;
+        if (cJSON_IsBool(jin_use)) want_in_use = cJSON_IsTrue(jin_use);
+
+        const char *new_ssid = NULL;
+        if (cJSON_IsString(jssid) && jssid->valuestring) new_ssid = jssid->valuestring;
+
+        if (new_ssid && new_ssid[0] == '\0' && !want_in_use) {
+            memset(n, 0, sizeof(*n));
+            continue;
+        }
+        if (new_ssid) {
+            strlcpy(n->ssid, new_ssid, sizeof(n->ssid));
+        }
+        // Password: null/missing -> preserve. Non-null string -> replace
+        // (empty string clears = open network).
+        if (cJSON_IsString(jpw) && jpw->valuestring) {
+            strlcpy(n->password, jpw->valuestring, sizeof(n->password));
+        }
+        n->in_use = (want_in_use && n->ssid[0]) ? 1 : 0;
+    }
+
+    cJSON_Delete(root);
+    settings_mark_dirty();
+    wifi_mgr_notify_changed();
+    return send_ok(req);
+}
+
+static esp_err_t wifi_forget_handler(httpd_req_t *req)
+{
+    int n = get_query_int(req, "n", -1);
+    if (n < 0 || n >= CB_NUM_WIFI) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad n");
+        return ESP_FAIL;
+    }
+    clockbox_settings_t *s = settings_get_mut();
+    memset(&s->wifi_nets[n], 0, sizeof(s->wifi_nets[n]));
+    settings_mark_dirty();
+    wifi_mgr_notify_changed();
+    return send_ok(req);
+}
+
+static esp_err_t wifi_scan_handler(httpd_req_t *req)
+{
+    enum { MAX = 24 };
+    wifi_mgr_scan_entry_t entries[MAX];
+    size_t got = 0;
+    esp_err_t err = wifi_mgr_scan(entries, MAX, &got);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "scan");
+        return ESP_FAIL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(root, "results");
+    for (size_t i = 0; i < got; ++i) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "ssid", entries[i].ssid);
+        cJSON_AddNumberToObject(o, "rssi", entries[i].rssi);
+        cJSON_AddNumberToObject(o, "auth", entries[i].authmode);
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(req, root);
+}
+
+// ---------------------------------------------------------------------------
 // /api/tz_list
 // ---------------------------------------------------------------------------
 
@@ -436,8 +554,19 @@ static esp_err_t tz_list_handler(httpd_req_t *req)
 
 static esp_err_t root_get(httpd_req_t *req)
 {
+    // While provisioning, serve the lightweight setup page at "/" so a
+    // freshly-connected phone lands on it without typing /setup.
+    if (g_state.wifi_ap_mode) {
+        return send_static(req, "text/html; charset=utf-8",
+                           setup_html_start, setup_html_end);
+    }
     return send_static(req, "text/html; charset=utf-8",
                        index_html_start, index_html_end);
+}
+static esp_err_t setup_get(httpd_req_t *req)
+{
+    return send_static(req, "text/html; charset=utf-8",
+                       setup_html_start, setup_html_end);
 }
 static esp_err_t css_get(httpd_req_t *req)
 {
@@ -574,7 +703,7 @@ esp_err_t web_ota_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 20;
+    cfg.max_uri_handlers = 24;
 
     httpd_handle_t srv = NULL;
     esp_err_t err = httpd_start(&srv, &cfg);
@@ -582,6 +711,7 @@ esp_err_t web_ota_start(void)
 
     static const httpd_uri_t routes[] = {
         { .uri = "/",                  .method = HTTP_GET,  .handler = root_get },
+        { .uri = "/setup",             .method = HTTP_GET,  .handler = setup_get },
         { .uri = "/app.css",           .method = HTTP_GET,  .handler = css_get },
         { .uri = "/app.js",            .method = HTTP_GET,  .handler = js_get },
         { .uri = "/api/status",        .method = HTTP_GET,  .handler = status_get },
@@ -592,6 +722,10 @@ esp_err_t web_ota_start(void)
         { .uri = "/api/presets",       .method = HTTP_GET,  .handler = presets_get_handler },
         { .uri = "/api/presets",       .method = HTTP_POST, .handler = presets_post_handler },
         { .uri = "/api/preset/apply",  .method = HTTP_POST, .handler = preset_apply_handler },
+        { .uri = "/api/wifi",          .method = HTTP_GET,  .handler = wifi_get_handler },
+        { .uri = "/api/wifi",          .method = HTTP_POST, .handler = wifi_post_handler },
+        { .uri = "/api/wifi/scan",     .method = HTTP_POST, .handler = wifi_scan_handler },
+        { .uri = "/api/wifi/forget",   .method = HTTP_POST, .handler = wifi_forget_handler },
         { .uri = "/api/tz_list",       .method = HTTP_GET,  .handler = tz_list_handler },
         { .uri = "/serverIndex",       .method = HTTP_GET,  .handler = server_index_get },
         { .uri = "/update",            .method = HTTP_POST, .handler = update_post },

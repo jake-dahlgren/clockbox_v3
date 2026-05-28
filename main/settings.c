@@ -72,6 +72,19 @@ static void seed_defaults(clockbox_settings_t *c)
     strlcpy(c->posix_tz, CONFIG_CLOCKBOX_POSIX_TZ, sizeof(c->posix_tz));
     strlcpy(c->tz_id, "Default", sizeof(c->tz_id));
 
+    // Seed WiFi slot 0 from compile-time Kconfig so the device can join the
+    // user's network on first flash without needing the on-device setup
+    // page. Empty SSID -> no seed (device will boot straight to AP-mode
+    // provisioning).
+    const char *kc_ssid = CONFIG_CLOCKBOX_WIFI_SSID;
+    if (kc_ssid && kc_ssid[0]) {
+        strlcpy(c->wifi_nets[0].ssid,     kc_ssid,
+                sizeof(c->wifi_nets[0].ssid));
+        strlcpy(c->wifi_nets[0].password, CONFIG_CLOCKBOX_WIFI_PASSWORD,
+                sizeof(c->wifi_nets[0].password));
+        c->wifi_nets[0].in_use = 1;
+    }
+
     // All alarms disabled, presets blank.
 }
 
@@ -88,31 +101,78 @@ void settings_load(void)
         return;
     }
 
-    size_t sz = sizeof(s_cfg);
-    clockbox_settings_t tmp;
-    err = nvs_get_blob(h, NVS_BLOB_KEY, &tmp, &sz);
+    // Read whatever is on disk into a small staging buffer big enough for
+    // either v1 or v2. The blob is read with the actual stored size, so
+    // nvs_get_blob fails-loud if we under-allocate; v2 is the larger of
+    // the two so sizing for v2 is sufficient.
+    uint8_t buf[sizeof(clockbox_settings_t)];
+    memset(buf, 0, sizeof(buf));
+    size_t sz = sizeof(buf);
+    err = nvs_get_blob(h, NVS_BLOB_KEY, buf, &sz);
     nvs_close(h);
 
-    bool ok = (err == ESP_OK)
-           && (sz == sizeof(tmp))
-           && (tmp.magic == CB_SETTINGS_MAGIC)
-           && (tmp.version == CB_SETTINGS_VERSION)
-           && (tmp.size == sizeof(tmp))
-           && (tmp.crc32 == compute_crc(&tmp));
-
-    if (!ok) {
-        ESP_LOGW(TAG, "stored settings invalid (err=%s sz=%u); seeding defaults",
-                 esp_err_to_name(err), (unsigned)sz);
-        seed_defaults(&s_cfg);
-        // Force a write on next debounce so the blob is initialized.
-        s_dirty_at_us = esp_timer_get_time();
+    // Fast path: blob is current version and passes CRC -> use as-is.
+    clockbox_settings_t *tmp = (clockbox_settings_t *)buf;
+    bool ok_v2 = (err == ESP_OK)
+              && (sz == sizeof(*tmp))
+              && (tmp->magic == CB_SETTINGS_MAGIC)
+              && (tmp->version == CB_SETTINGS_VERSION)
+              && (tmp->size == sizeof(*tmp))
+              && (tmp->crc32 == compute_crc(tmp));
+    if (ok_v2) {
+        memcpy(&s_cfg, tmp, sizeof(s_cfg));
+        memcpy(&s_last_written, tmp, sizeof(s_last_written));
+        s_last_written_valid = true;
+        ESP_LOGI(TAG, "settings loaded (v%u)", s_cfg.version);
         return;
     }
 
-    memcpy(&s_cfg, &tmp, sizeof(s_cfg));
-    memcpy(&s_last_written, &tmp, sizeof(s_last_written));
-    s_last_written_valid = true;
-    ESP_LOGI(TAG, "settings loaded (v%u)", s_cfg.version);
+    // v1 migration: stored blob is smaller (no wifi_nets), version is 1,
+    // and its CRC32 is computed over (sz - 4) bytes. Preserve user data
+    // (alarms, presets, location, color, etc.), seed wifi slot 0 from
+    // Kconfig, then schedule a rewrite as v2.
+    const size_t v1_size =
+        sizeof(clockbox_settings_t) - sizeof(((clockbox_settings_t *)0)->wifi_nets);
+    if (err == ESP_OK && sz == v1_size) {
+        uint16_t stored_ver, stored_sz;
+        uint32_t stored_magic, stored_crc;
+        memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
+        memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
+        memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
+        memcpy(&stored_crc,   buf + (v1_size - sizeof(uint32_t)),           sizeof(stored_crc));
+        uint32_t calc_crc = esp_crc32_le(0, buf, v1_size - sizeof(uint32_t));
+
+        if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 1 &&
+            stored_sz == v1_size && stored_crc == calc_crc) {
+            // Copy the prefix (everything up to and including presets) from
+            // the v1 blob, then fill in the v2 tail.
+            const size_t prefix = offsetof(clockbox_settings_t, wifi_nets);
+            memset(&s_cfg, 0, sizeof(s_cfg));
+            memcpy(&s_cfg, buf, prefix);
+            // Seed wifi_nets[0] from Kconfig (same logic as seed_defaults()).
+            const char *kc_ssid = CONFIG_CLOCKBOX_WIFI_SSID;
+            if (kc_ssid && kc_ssid[0]) {
+                strlcpy(s_cfg.wifi_nets[0].ssid, kc_ssid,
+                        sizeof(s_cfg.wifi_nets[0].ssid));
+                strlcpy(s_cfg.wifi_nets[0].password, CONFIG_CLOCKBOX_WIFI_PASSWORD,
+                        sizeof(s_cfg.wifi_nets[0].password));
+                s_cfg.wifi_nets[0].in_use = 1;
+            }
+            s_cfg.magic   = CB_SETTINGS_MAGIC;
+            s_cfg.version = CB_SETTINGS_VERSION;
+            s_cfg.size    = sizeof(s_cfg);
+            // Force flush -> blob becomes v2 on disk on next debounce tick.
+            s_dirty_at_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "migrated settings v1 -> v2 (alarms/presets preserved)");
+            return;
+        }
+    }
+
+    ESP_LOGW(TAG, "stored settings invalid (err=%s sz=%u); seeding defaults",
+             esp_err_to_name(err), (unsigned)sz);
+    seed_defaults(&s_cfg);
+    // Force a write on next debounce so the blob is initialized.
+    s_dirty_at_us = esp_timer_get_time();
 }
 
 const clockbox_settings_t *settings_get(void)      { return &s_cfg; }

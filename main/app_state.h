@@ -14,11 +14,15 @@ typedef enum {
 
 typedef struct {
     bool wifi_connected;
+    bool wifi_ap_mode;        // true while SoftAP provisioning is active
     bool ntp_synced;
     bool rtc_present;
     bool rtc_updated;
     bool weather_ok;
     bool ota_ready;
+
+    // SSID currently associated in STA mode (empty when not connected).
+    char wifi_active_ssid[33];
 
     // User-toggled display state
     display_mode_t display_mode;

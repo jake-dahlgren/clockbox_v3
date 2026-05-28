@@ -55,4 +55,13 @@ menu "Clockbox Configuration"
         string "Web OTA password"
         default "update"
 
+    config CLOCKBOX_AP_SSID
+        string "Setup AP SSID"
+        default "clockbox-setup"
+        help
+            SSID broadcast by the device when no saved WiFi network can be
+            joined (or when BUTTON_FOUR is held at boot). The AP is open
+            (no password) and only exposes the WiFi configuration page on
+            http://192.168.4.1/.
+
 endmenu

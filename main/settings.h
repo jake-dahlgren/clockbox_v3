@@ -14,15 +14,18 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    1
+#define CB_SETTINGS_VERSION    2
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
+#define CB_NUM_WIFI            4
 #define CB_ALARM_MSG_LEN       65   // 64 chars + NUL
 #define CB_PRESET_NAME_LEN     16
 #define CB_OWM_CITY_LEN        48
 #define CB_OWM_STATE_LEN       8
 #define CB_TZ_ID_LEN           32
 #define CB_POSIX_TZ_LEN        48
+#define CB_WIFI_SSID_LEN       33   // 32 chars + NUL (802.11 max)
+#define CB_WIFI_PASS_LEN       65   // 64 chars + NUL (WPA2-PSK max)
 
 typedef struct {
     uint8_t enabled;          // 0/1
@@ -41,6 +44,13 @@ typedef struct {
     uint8_t  brightness;      // 1..5; 0 == "don't touch"
     uint8_t  _pad[3];
 } cb_preset_t;
+
+typedef struct {
+    char    ssid    [CB_WIFI_SSID_LEN];
+    char    password[CB_WIFI_PASS_LEN];
+    uint8_t in_use;           // 0/1 - slot is configured and should be tried
+    uint8_t _pad[3];
+} cb_wifi_net_t;
 
 typedef struct {
     uint32_t magic;
@@ -62,6 +72,10 @@ typedef struct {
 
     cb_alarm_t  alarms [CB_NUM_ALARMS];
     cb_preset_t presets[CB_NUM_PRESETS];
+
+    // Added in v2. On v1->v2 migration, slot 0 is seeded from the
+    // CLOCKBOX_WIFI_SSID/PASSWORD Kconfig values.
+    cb_wifi_net_t wifi_nets[CB_NUM_WIFI];
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;

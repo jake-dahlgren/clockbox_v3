@@ -37,4 +37,5 @@ idf_component_register(
         "www/index.html"
         "www/app.css"
         "www/app.js"
+        "www/setup.html"
 )

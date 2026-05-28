@@ -104,7 +104,7 @@ void app_main(void)
     buttons_init();
     bool wifi_debug = buttons_boot_button_pressed();
     if (wifi_debug) {
-        ESP_LOGW(TAG, "BUTTON_FOUR held at boot - entering wifi-debug wait");
+        ESP_LOGW(TAG, "BUTTON_FOUR held at boot - forcing AP provisioning mode");
     }
     buttons_start_task();
 
@@ -119,18 +119,26 @@ void app_main(void)
     ext_rtc_init();
     time_sync_set_callback(on_sntp_sync);
 
-    // Best-effort wifi bring-up. In debug mode we block until connected,
-    // otherwise we time-bound the initial attempt so the clock face still
-    // comes up offline (RTC fallback - TODO).
-    uint32_t wifi_timeout_ms = wifi_debug ? portMAX_DELAY : 15000;
-    wifi_sta_start(wifi_timeout_ms);
+    // WiFi manager: walks saved network slots, falls back to a SoftAP
+    // provisioning page when none can be joined. Non-blocking; we wait
+    // briefly here so SNTP/weather kick off promptly when STA succeeds.
+    wifi_mgr_start(wifi_debug);
+    wifi_mgr_wait_connected(wifi_debug ? 0 : 15000);
 
-    if (g_state.wifi_connected) {
-        time_sync_start();
-        web_ota_start();
-    } else {
-        ESP_LOGW(TAG, "no wifi - running offline; web OTA disabled%s",
-                 g_state.rtc_present ? " (clock served from RTC)" : "");
+    // Always start the web server: in STA mode it serves the full SPA at
+    // <hostname>.local; in AP-provision mode it serves the lightweight
+    // setup page at http://192.168.4.1/.
+    web_ota_start();
+
+    // SNTP polling is configured unconditionally; it idles harmlessly
+    // when the network is down and will sync as soon as STA comes up
+    // (including after a transition out of AP-provisioning mode).
+    time_sync_start();
+
+    if (!g_state.wifi_connected) {
+        ESP_LOGW(TAG, "no wifi yet - SNTP deferred%s%s",
+                 g_state.rtc_present ? " (clock served from RTC)" : "",
+                 g_state.wifi_ap_mode ? " (AP provisioning active)" : "");
     }
 
     // Boot beep mirrors the v2 behavior (longer in debug mode).
