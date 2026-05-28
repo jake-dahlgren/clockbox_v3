@@ -70,7 +70,7 @@ extern "C" bool panel_init(void)
                                              // color depth (higher values
                                              // force bit-depth reduction and
                                              // produce visible BCM shimmer)
-        6                                    // pixel_color_depth_bits: matches
+        8                                    // pixel_color_depth_bits: matches
                                              // the v2 Adafruit_Protomatter
                                              // setting. Default is 8, which
                                              // makes the MSB BCM plane very
