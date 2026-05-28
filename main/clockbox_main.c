@@ -18,6 +18,7 @@
 //
 
 #include "app_state.h"
+#include "alarms.h"
 #include "board_pins.h"
 #include "buttons.h"
 #include "display.h"
@@ -28,6 +29,7 @@
 #include "nvs_flash.h"
 #include "piezo.h"
 #include "rtc.h"
+#include "settings.h"
 #include "time_sync.h"
 #include "weather.h"
 #include "web_ota.h"
@@ -88,6 +90,13 @@ void app_main(void)
         nvs_flash_init();
     }
 
+    // Load persistent settings before anything that reads them (display,
+    // time_sync, weather, alarms). settings_apply_to_state() seeds the
+    // live g_state fields from the stored blob.
+    settings_load();
+    settings_apply_to_state();
+    settings_start_task();
+
     // Display before anything else so the user gets visible feedback.
     display_init();
     display_start_task();
@@ -132,6 +141,8 @@ void app_main(void)
     }
 
     xTaskCreate(periodic_task, "periodic", 4096, NULL, 4, NULL);
+    alarms_init();
+    alarms_start_task();
 
     ESP_LOGI(TAG, "init done; free heap = %u bytes",
              (unsigned)esp_get_free_heap_size());

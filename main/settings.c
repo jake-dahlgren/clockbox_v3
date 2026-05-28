@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT
+#include "settings.h"
+
+#include <string.h>
+
+#include "app_state.h"
+#include "esp_crc.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "settings";
+
+#define NVS_NAMESPACE  "cbox"
+#define NVS_BLOB_KEY   "cfg"
+#define DEBOUNCE_MS    5000
+
+static clockbox_settings_t s_cfg;
+static clockbox_settings_t s_last_written;
+static bool                s_last_written_valid = false;
+static SemaphoreHandle_t   s_lock;
+static volatile int64_t    s_dirty_at_us = 0;   // 0 = clean
+static bool                s_task_started = false;
+
+static uint32_t compute_crc(const clockbox_settings_t *c)
+{
+    // CRC32 over all bytes except the trailing crc32 field itself.
+    size_t n = offsetof(clockbox_settings_t, crc32);
+    return esp_crc32_le(0, (const uint8_t *)c, n);
+}
+
+static void seed_defaults(clockbox_settings_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->magic   = CB_SETTINGS_MAGIC;
+    c->version = CB_SETTINGS_VERSION;
+    c->size    = sizeof(*c);
+
+    c->brightness       = 5;
+    c->display_mode     = CB_DISPLAY_TIME_WEATHER;
+    c->hide_status_leds = 0;
+    c->dynamic_color    = 0x0119;    // RGB565 ~ deep purple (matches v2)
+    c->active_preset    = -1;
+
+    // Seed location/TZ from Kconfig. CLOCKBOX_OWM_LOCATION is "City,ST,US"
+    // historically; split out city+state if comma-separated, else dump whole
+    // string into city.
+    const char *loc = CONFIG_CLOCKBOX_OWM_LOCATION;
+    const char *comma = strchr(loc, ',');
+    if (comma) {
+        size_t city_len = (size_t)(comma - loc);
+        if (city_len >= sizeof(c->owm_city)) city_len = sizeof(c->owm_city) - 1;
+        memcpy(c->owm_city, loc, city_len);
+        c->owm_city[city_len] = '\0';
+        // After the first comma, take up to next comma as state.
+        const char *st = comma + 1;
+        const char *comma2 = strchr(st, ',');
+        size_t st_len = comma2 ? (size_t)(comma2 - st) : strlen(st);
+        if (st_len >= sizeof(c->owm_state)) st_len = sizeof(c->owm_state) - 1;
+        memcpy(c->owm_state, st, st_len);
+        c->owm_state[st_len] = '\0';
+    } else {
+        strlcpy(c->owm_city, loc, sizeof(c->owm_city));
+        strlcpy(c->owm_state, "", sizeof(c->owm_state));
+    }
+
+    strlcpy(c->posix_tz, CONFIG_CLOCKBOX_POSIX_TZ, sizeof(c->posix_tz));
+    strlcpy(c->tz_id, "Default", sizeof(c->tz_id));
+
+    // All alarms disabled, presets blank.
+}
+
+void settings_load(void)
+{
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_open failed (%s); using defaults",
+                 esp_err_to_name(err));
+        seed_defaults(&s_cfg);
+        return;
+    }
+
+    size_t sz = sizeof(s_cfg);
+    clockbox_settings_t tmp;
+    err = nvs_get_blob(h, NVS_BLOB_KEY, &tmp, &sz);
+    nvs_close(h);
+
+    bool ok = (err == ESP_OK)
+           && (sz == sizeof(tmp))
+           && (tmp.magic == CB_SETTINGS_MAGIC)
+           && (tmp.version == CB_SETTINGS_VERSION)
+           && (tmp.size == sizeof(tmp))
+           && (tmp.crc32 == compute_crc(&tmp));
+
+    if (!ok) {
+        ESP_LOGW(TAG, "stored settings invalid (err=%s sz=%u); seeding defaults",
+                 esp_err_to_name(err), (unsigned)sz);
+        seed_defaults(&s_cfg);
+        // Force a write on next debounce so the blob is initialized.
+        s_dirty_at_us = esp_timer_get_time();
+        return;
+    }
+
+    memcpy(&s_cfg, &tmp, sizeof(s_cfg));
+    memcpy(&s_last_written, &tmp, sizeof(s_last_written));
+    s_last_written_valid = true;
+    ESP_LOGI(TAG, "settings loaded (v%u)", s_cfg.version);
+}
+
+const clockbox_settings_t *settings_get(void)      { return &s_cfg; }
+clockbox_settings_t       *settings_get_mut(void)  { return &s_cfg; }
+
+void settings_mark_dirty(void)
+{
+    s_dirty_at_us = esp_timer_get_time();
+}
+
+void settings_apply_to_state(void)
+{
+    g_state.brightness       = s_cfg.brightness ? s_cfg.brightness : 5;
+    g_state.display_mode     = (display_mode_t)s_cfg.display_mode;
+    g_state.hide_status_leds = s_cfg.hide_status_leds != 0;
+    g_state.dynamic_color    = s_cfg.dynamic_color;
+}
+
+static void flush_to_nvs(void)
+{
+    s_cfg.magic   = CB_SETTINGS_MAGIC;
+    s_cfg.version = CB_SETTINGS_VERSION;
+    s_cfg.size    = sizeof(s_cfg);
+    s_cfg.crc32   = compute_crc(&s_cfg);
+
+    if (s_last_written_valid &&
+        memcmp(&s_cfg, &s_last_written, sizeof(s_cfg)) == 0) {
+        return;  // no-op write avoided
+    }
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs_open: %s", esp_err_to_name(err));
+        return;
+    }
+    err = nvs_set_blob(h, NVS_BLOB_KEY, &s_cfg, sizeof(s_cfg));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "nvs write: %s", esp_err_to_name(err));
+        return;
+    }
+    memcpy(&s_last_written, &s_cfg, sizeof(s_last_written));
+    s_last_written_valid = true;
+    ESP_LOGI(TAG, "settings saved (%u bytes)", (unsigned)sizeof(s_cfg));
+}
+
+static void task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        int64_t when = s_dirty_at_us;
+        if (when == 0) continue;
+        int64_t now = esp_timer_get_time();
+        if ((now - when) < (int64_t)DEBOUNCE_MS * 1000) continue;
+        // Clear before writing so a change during the write isn't missed.
+        s_dirty_at_us = 0;
+        flush_to_nvs();
+    }
+}
+
+void settings_start_task(void)
+{
+    if (s_task_started) return;
+    s_task_started = true;
+    xTaskCreate(task, "settings", 4096, NULL, 3, NULL);
+}

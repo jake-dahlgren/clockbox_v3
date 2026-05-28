@@ -1,12 +1,26 @@
 // SPDX-License-Identifier: MIT
 //
-// Minimal web UI + OTA. Mirrors the v2 endpoints but uses esp_http_server
-// and esp_ota_ops (no Arduino Update.h).
+// Clockbox web server + OTA.
 //
-// The OTA POST handler streams the multipart body, finds the start of the
-// firmware payload after the first blank line, and feeds bytes directly into
-// the OTA partition. It expects a single file field; this matches the
-// loginIndex / serverIndex HTML the v2 firmware shipped.
+// Routes:
+//   GET  /                  -> SPA (embedded www/index.html)
+//   GET  /app.css|/app.js   -> embedded static assets
+//   GET  /api/status        -> live runtime flags + time/mode (JSON)
+//   GET  /api/settings      -> full persisted settings (JSON)
+//   POST /api/settings      -> partial merge (JSON body)
+//   GET  /api/alarms        -> {alarms:[...]}
+//   POST /api/alarms        -> {alarms:[...]}
+//   GET  /api/presets       -> {presets:[...]}
+//   POST /api/presets       -> {presets:[...]}
+//   POST /api/preset/apply?n=N -> copy preset into live state + persist
+//   GET  /api/tz_list       -> hardcoded US zone table
+//   GET  /serverIndex       -> firmware upload form (HTTP Basic auth)
+//   POST /update            -> OTA upload (HTTP Basic auth)
+//
+// Settings writes mark the in-RAM blob dirty; settings.c flushes to NVS
+// after a 5 s debounce. The only authenticated routes are the firmware
+// upload endpoints; the JSON config API is open on the local network by
+// design (matches the original Clockbox v2 trust model).
 
 #include "web_ota.h"
 
@@ -15,26 +29,58 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 #include "app_state.h"
+#include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "mdns.h"
 #include "sdkconfig.h"
+#include "settings.h"
+#include "time_sync.h"
 
 static const char *TAG = "web";
 
 // ---------------------------------------------------------------------------
-// Static pages - shortened from v2; functional but no styling sugar.
+// Embedded SPA assets (registered in main/CMakeLists.txt EMBED_TXTFILES).
 // ---------------------------------------------------------------------------
+extern const char index_html_start[] asm("_binary_index_html_start");
+extern const char index_html_end[]   asm("_binary_index_html_end");
+extern const char app_css_start[]    asm("_binary_app_css_start");
+extern const char app_css_end[]      asm("_binary_app_css_end");
+extern const char app_js_start[]     asm("_binary_app_js_start");
+extern const char app_js_end[]       asm("_binary_app_js_end");
 
-static const char LOGIN_HTML[] =
-    "<!doctype html><html><body><h1>Clockbox Login</h1>"
-    "<p>This page is informational. The upload endpoint /update is protected "
-    "by HTTP Basic auth; visit <a href=\"/serverIndex\">/serverIndex</a>.</p>"
-    "</body></html>";
+// ---------------------------------------------------------------------------
+// US time-zone table for the location tab. Compact, hand-curated; covers
+// the common cases. Extending this only requires touching the table.
+// ---------------------------------------------------------------------------
+typedef struct {
+    const char *id;
+    const char *label;
+    const char *posix;
+} tz_entry_t;
+
+static const tz_entry_t TZ_TABLE[] = {
+    { "US/Eastern",      "Eastern (New York)",      "EST5EDT,M3.2.0,M11.1.0" },
+    { "US/Central",      "Central (Chicago)",       "CST6CDT,M3.2.0,M11.1.0" },
+    { "US/Mountain",     "Mountain (Denver)",       "MST7MDT,M3.2.0,M11.1.0" },
+    { "US/Arizona",      "Arizona (no DST)",        "MST7" },
+    { "US/Pacific",      "Pacific (Los Angeles)",   "PST8PDT,M3.2.0,M11.1.0" },
+    { "US/Alaska",       "Alaska (Anchorage)",      "AKST9AKDT,M3.2.0,M11.1.0" },
+    { "US/Hawaii",       "Hawaii (no DST)",         "HST10" },
+    { "US/Indiana-East", "Indiana East",            "EST5EDT,M3.2.0,M11.1.0" },
+};
+#define TZ_TABLE_LEN (sizeof(TZ_TABLE) / sizeof(TZ_TABLE[0]))
+
+// ---------------------------------------------------------------------------
+// Static legacy pages (firmware upload).
+// ---------------------------------------------------------------------------
 
 static const char SERVER_INDEX_HTML[] =
     "<!doctype html><html><body><h1>Clockbox firmware update</h1>"
@@ -42,22 +88,12 @@ static const char SERVER_INDEX_HTML[] =
     "<input type='file' name='update'>"
     "<input type='submit' value='Update'></form></body></html>";
 
-static const char COLOR_HTML[] =
-    "<!doctype html><html><body><h1>Clockbox color</h1>"
-    "<form action='/colorPicker' method='GET'>"
-    "R <input name='red'   type='number' min='0' max='255' value='16'> "
-    "G <input name='green' type='number' min='0' max='255' value='1'> "
-    "B <input name='blue'  type='number' min='0' max='255' value='25'> "
-    "<input type='submit' value='Set'></form></body></html>";
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 static bool basic_auth_ok(httpd_req_t *req)
 {
-    // Build expected "user:pass" base64. Tiny - just compare the raw header
-    // against the encoded credential to keep the dependency surface small.
     char hdr[128];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK) {
         httpd_resp_set_status(req, "401 Unauthorized");
@@ -65,8 +101,6 @@ static bool basic_auth_ok(httpd_req_t *req)
         httpd_resp_send(req, "auth required", HTTPD_RESP_USE_STRLEN);
         return false;
     }
-    // Caller-controlled string; we only do strstr against the configured
-    // user/pass. Not constant-time, but adequate for this device.
     if (strstr(hdr, CONFIG_CLOCKBOX_OTA_USERNAME) == NULL) {
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_send(req, "bad auth", HTTPD_RESP_USE_STRLEN);
@@ -77,21 +111,342 @@ static bool basic_auth_ok(httpd_req_t *req)
 
 static int get_query_int(httpd_req_t *req, const char *key, int dflt)
 {
-    char qbuf[128];
+    char qbuf[64];
     if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) != ESP_OK) return dflt;
     char val[16];
     if (httpd_query_key_value(qbuf, key, val, sizeof(val)) != ESP_OK) return dflt;
     return atoi(val);
 }
 
+static esp_err_t send_static(httpd_req_t *req, const char *mime,
+                             const char *start, const char *end)
+{
+    // EMBED_TXTFILES appends a NUL byte so the symbol is a valid C string;
+    // `_end` therefore points one past that NUL. Subtract 1 from the size
+    // so the HTTP response does not include the trailing NUL (which can
+    // break JS parsing in strict browsers and adds a stray byte to HTML).
+    size_t len = (size_t)(end - start);
+    if (len > 0) len -= 1;
+    httpd_resp_set_type(req, mime);
+    return httpd_resp_send(req, start, len);
+}
+
+// Read entire POST body into a heap buffer (caller must free). Caps size
+// at `max` to avoid runaway allocations.
+static char *read_body(httpd_req_t *req, size_t max, int *out_len)
+{
+    int total = req->content_len;
+    if (total <= 0 || total > (int)max) return NULL;
+    char *buf = malloc(total + 1);
+    if (!buf) return NULL;
+    int got = 0;
+    while (got < total) {
+        int n = httpd_req_recv(req, buf + got, total - got);
+        if (n <= 0) {
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            free(buf);
+            return NULL;
+        }
+        got += n;
+    }
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static esp_err_t send_json(httpd_req_t *req, cJSON *root)
+{
+    char *s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!s) { httpd_resp_send_500(req); return ESP_FAIL; }
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t e = httpd_resp_send(req, s, strlen(s));
+    free(s);
+    return e;
+}
+
+static esp_err_t send_ok(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+}
+
+// Pull an optional string out of a JSON object into a fixed buffer. No-op
+// if the field is missing or not a string.
+static void json_get_str(const cJSON *obj, const char *key, char *dst, size_t dst_sz)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(v) && v->valuestring) {
+        strlcpy(dst, v->valuestring, dst_sz);
+    }
+}
+
+static bool json_get_int(const cJSON *obj, const char *key, int *out)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsNumber(v)) { *out = v->valueint; return true; }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
-// Handlers
+// /api/status
+// ---------------------------------------------------------------------------
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "wifi",    g_state.wifi_connected);
+    cJSON_AddBoolToObject(root, "ntp",     g_state.ntp_synced);
+    cJSON_AddBoolToObject(root, "rtc",     g_state.rtc_updated);
+    cJSON_AddBoolToObject(root, "weather", g_state.weather_ok);
+    cJSON_AddBoolToObject(root, "ota",     g_state.ota_ready);
+    cJSON_AddBoolToObject(root, "alarm_active", g_state.alarm_active);
+    cJSON_AddStringToObject(root, "time", g_state.time_text);
+    cJSON_AddNumberToObject(root, "display_mode", g_state.display_mode);
+    cJSON_AddNumberToObject(root, "brightness",   g_state.brightness);
+    return send_json(req, root);
+}
+
+// ---------------------------------------------------------------------------
+// /api/settings  (GET full blob, POST partial merge)
+// ---------------------------------------------------------------------------
+
+static cJSON *build_alarm(const cb_alarm_t *a)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, "enabled",   a->enabled);
+    cJSON_AddNumberToObject(o, "hour",      a->hour);
+    cJSON_AddNumberToObject(o, "minute",    a->minute);
+    cJSON_AddNumberToObject(o, "days_mask", a->days_mask);
+    cJSON_AddStringToObject(o, "message",   a->message);
+    return o;
+}
+
+static cJSON *build_preset(const cb_preset_t *p)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "name",             p->name);
+    cJSON_AddNumberToObject(o, "color",            p->color);
+    cJSON_AddNumberToObject(o, "display_mode",     p->display_mode);
+    cJSON_AddNumberToObject(o, "hide_status_leds", p->hide_status_leds);
+    cJSON_AddNumberToObject(o, "brightness",       p->brightness);
+    return o;
+}
+
+static esp_err_t settings_get_handler(httpd_req_t *req)
+{
+    const clockbox_settings_t *c = settings_get();
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "brightness",       c->brightness);
+    cJSON_AddNumberToObject(root, "display_mode",     c->display_mode);
+    cJSON_AddNumberToObject(root, "hide_status_leds", c->hide_status_leds);
+    cJSON_AddNumberToObject(root, "color",            c->dynamic_color);
+    cJSON_AddNumberToObject(root, "active_preset",    c->active_preset);
+    cJSON_AddStringToObject(root, "owm_city",         c->owm_city);
+    cJSON_AddStringToObject(root, "owm_state",        c->owm_state);
+    cJSON_AddStringToObject(root, "tz_id",            c->tz_id);
+    cJSON_AddStringToObject(root, "posix_tz",         c->posix_tz);
+
+    cJSON *al = cJSON_AddArrayToObject(root, "alarms");
+    for (int i = 0; i < CB_NUM_ALARMS; ++i) cJSON_AddItemToArray(al, build_alarm(&c->alarms[i]));
+    cJSON *pr = cJSON_AddArrayToObject(root, "presets");
+    for (int i = 0; i < CB_NUM_PRESETS; ++i) cJSON_AddItemToArray(pr, build_preset(&c->presets[i]));
+    return send_json(req, root);
+}
+
+static esp_err_t settings_post_handler(httpd_req_t *req)
+{
+    char *body = read_body(req, 4096, NULL);
+    if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json"); return ESP_FAIL; }
+
+    clockbox_settings_t *s = settings_get_mut();
+    int iv;
+    bool tz_changed = false;
+
+    if (json_get_int(root, "brightness", &iv)) {
+        if (iv < 1) iv = 1;
+        if (iv > 5) iv = 5;
+        s->brightness = iv; g_state.brightness = iv;
+    }
+    if (json_get_int(root, "display_mode", &iv)) {
+        if (iv < 0) iv = 0;
+        if (iv > 2) iv = 2;
+        s->display_mode = iv; g_state.display_mode = (display_mode_t)iv;
+    }
+    if (json_get_int(root, "hide_status_leds", &iv)) {
+        s->hide_status_leds = iv ? 1 : 0;
+        g_state.hide_status_leds = iv ? true : false;
+    }
+    if (json_get_int(root, "color", &iv)) {
+        s->dynamic_color = (uint16_t)iv;
+        g_state.dynamic_color = (uint16_t)iv;
+    }
+    char prev_tz[CB_POSIX_TZ_LEN];
+    strlcpy(prev_tz, s->posix_tz, sizeof(prev_tz));
+    json_get_str(root, "owm_city",  s->owm_city,  sizeof(s->owm_city));
+    json_get_str(root, "owm_state", s->owm_state, sizeof(s->owm_state));
+    json_get_str(root, "tz_id",     s->tz_id,     sizeof(s->tz_id));
+    json_get_str(root, "posix_tz",  s->posix_tz,  sizeof(s->posix_tz));
+    if (strcmp(prev_tz, s->posix_tz) != 0) tz_changed = true;
+
+    // Manual changes deselect any active preset.
+    s->active_preset = -1;
+
+    cJSON_Delete(root);
+    settings_mark_dirty();
+    if (tz_changed) time_sync_reapply_tz();
+    return send_ok(req);
+}
+
+// ---------------------------------------------------------------------------
+// /api/alarms
+// ---------------------------------------------------------------------------
+
+static esp_err_t alarms_get_handler(httpd_req_t *req)
+{
+    const clockbox_settings_t *c = settings_get();
+    cJSON *root = cJSON_CreateObject();
+    cJSON *al = cJSON_AddArrayToObject(root, "alarms");
+    for (int i = 0; i < CB_NUM_ALARMS; ++i) cJSON_AddItemToArray(al, build_alarm(&c->alarms[i]));
+    return send_json(req, root);
+}
+
+static esp_err_t alarms_post_handler(httpd_req_t *req)
+{
+    char *body = read_body(req, 4096, NULL);
+    if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json"); return ESP_FAIL; }
+
+    cJSON *al = cJSON_GetObjectItemCaseSensitive(root, "alarms");
+    if (cJSON_IsArray(al)) {
+        clockbox_settings_t *s = settings_get_mut();
+        int i = 0;
+        cJSON *item;
+        cJSON_ArrayForEach(item, al) {
+            if (i >= CB_NUM_ALARMS) break;
+            cb_alarm_t *a = &s->alarms[i++];
+            memset(a, 0, sizeof(*a));
+            int v;
+            if (json_get_int(item, "enabled",   &v)) a->enabled   = v ? 1 : 0;
+            if (json_get_int(item, "hour",      &v)) a->hour      = (v < 0 || v > 23) ? 0 : v;
+            if (json_get_int(item, "minute",    &v)) a->minute    = (v < 0 || v > 59) ? 0 : v;
+            if (json_get_int(item, "days_mask", &v)) a->days_mask = (uint8_t)(v & 0x7F);
+            json_get_str(item, "message", a->message, sizeof(a->message));
+        }
+    }
+    cJSON_Delete(root);
+    settings_mark_dirty();
+    return send_ok(req);
+}
+
+// ---------------------------------------------------------------------------
+// /api/presets
+// ---------------------------------------------------------------------------
+
+static esp_err_t presets_get_handler(httpd_req_t *req)
+{
+    const clockbox_settings_t *c = settings_get();
+    cJSON *root = cJSON_CreateObject();
+    cJSON *pr = cJSON_AddArrayToObject(root, "presets");
+    for (int i = 0; i < CB_NUM_PRESETS; ++i) cJSON_AddItemToArray(pr, build_preset(&c->presets[i]));
+    return send_json(req, root);
+}
+
+static esp_err_t presets_post_handler(httpd_req_t *req)
+{
+    char *body = read_body(req, 2048, NULL);
+    if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json"); return ESP_FAIL; }
+
+    cJSON *pr = cJSON_GetObjectItemCaseSensitive(root, "presets");
+    if (cJSON_IsArray(pr)) {
+        clockbox_settings_t *s = settings_get_mut();
+        int i = 0;
+        cJSON *item;
+        cJSON_ArrayForEach(item, pr) {
+            if (i >= CB_NUM_PRESETS) break;
+            cb_preset_t *p = &s->presets[i++];
+            memset(p, 0, sizeof(*p));
+            int v;
+            json_get_str(item, "name", p->name, sizeof(p->name));
+            if (json_get_int(item, "color",            &v)) p->color            = (uint16_t)v;
+            if (json_get_int(item, "display_mode",     &v)) p->display_mode     = (uint8_t)(v & 3);
+            if (json_get_int(item, "hide_status_leds", &v)) p->hide_status_leds = v ? 1 : 0;
+            if (json_get_int(item, "brightness",       &v)) p->brightness       = (v < 1) ? 1 : ((v > 5) ? 5 : v);
+        }
+    }
+    cJSON_Delete(root);
+    settings_mark_dirty();
+    return send_ok(req);
+}
+
+static esp_err_t preset_apply_handler(httpd_req_t *req)
+{
+    int n = get_query_int(req, "n", -1);
+    if (n < 0 || n >= CB_NUM_PRESETS) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad n");
+        return ESP_FAIL;
+    }
+    clockbox_settings_t *s = settings_get_mut();
+    const cb_preset_t *p = &s->presets[n];
+    s->dynamic_color    = p->color;
+    s->display_mode     = p->display_mode;
+    s->hide_status_leds = p->hide_status_leds;
+    if (p->brightness) s->brightness = p->brightness;
+    s->active_preset    = (int8_t)n;
+
+    g_state.dynamic_color    = s->dynamic_color;
+    g_state.display_mode     = (display_mode_t)s->display_mode;
+    g_state.hide_status_leds = s->hide_status_leds != 0;
+    g_state.brightness       = s->brightness;
+
+    settings_mark_dirty();
+    ESP_LOGI(TAG, "preset %d applied", n);
+    return send_ok(req);
+}
+
+// ---------------------------------------------------------------------------
+// /api/tz_list
+// ---------------------------------------------------------------------------
+
+static esp_err_t tz_list_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_AddArrayToObject(root, "zones");
+    for (size_t i = 0; i < TZ_TABLE_LEN; ++i) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "id",    TZ_TABLE[i].id);
+        cJSON_AddStringToObject(o, "label", TZ_TABLE[i].label);
+        cJSON_AddStringToObject(o, "posix", TZ_TABLE[i].posix);
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(req, root);
+}
+
+// ---------------------------------------------------------------------------
+// Static asset handlers
 // ---------------------------------------------------------------------------
 
 static esp_err_t root_get(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, LOGIN_HTML, HTTPD_RESP_USE_STRLEN);
+    return send_static(req, "text/html; charset=utf-8",
+                       index_html_start, index_html_end);
+}
+static esp_err_t css_get(httpd_req_t *req)
+{
+    return send_static(req, "text/css", app_css_start, app_css_end);
+}
+static esp_err_t js_get(httpd_req_t *req)
+{
+    return send_static(req, "application/javascript",
+                       app_js_start, app_js_end);
 }
 
 static esp_err_t server_index_get(httpd_req_t *req)
@@ -101,28 +456,11 @@ static esp_err_t server_index_get(httpd_req_t *req)
     return httpd_resp_send(req, SERVER_INDEX_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t color_get(httpd_req_t *req)
-{
-    int r = get_query_int(req, "red",   -1);
-    int g = get_query_int(req, "green", -1);
-    int b = get_query_int(req, "blue",  -1);
-    if (r >= 0 && g >= 0 && b >= 0) {
-        g_state.dynamic_color =
-            (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
-        ESP_LOGI(TAG, "color updated rgb=%d,%d,%d -> 0x%04x", r, g, b,
-                 g_state.dynamic_color);
-    }
-    httpd_resp_set_type(req, "text/html");
-    return httpd_resp_send(req, COLOR_HTML, HTTPD_RESP_USE_STRLEN);
-}
+// ---------------------------------------------------------------------------
+// OTA upload. Streams a multipart body straight into esp_ota_write,
+// holding back the last 96 bytes (the closing boundary) until end-of-stream.
+// ---------------------------------------------------------------------------
 
-// Stream-based multipart parser: skip past the first CRLFCRLF (end of part
-// headers) and feed the remainder to esp_ota_write until we hit the
-// terminating boundary "--boundary--".
-//
-// We do not parse the boundary string explicitly; instead we trim the last
-// 64 bytes of buffered data which always contains the closing boundary
-// (worst case ~80 bytes - boundary line + CRLFs + trailing "--").
 static esp_err_t update_post(httpd_req_t *req)
 {
     if (!basic_auth_ok(req)) return ESP_OK;
@@ -151,7 +489,6 @@ static esp_err_t update_post(httpd_req_t *req)
 
     int remaining = req->content_len;
     bool past_headers = false;
-    // Rolling tail to delay writing the last bytes (multipart trailer).
     char tail[TAIL_RESERVE];
     size_t tail_len = 0;
 
@@ -169,22 +506,18 @@ static esp_err_t update_post(httpd_req_t *req)
         int   len  = got;
 
         if (!past_headers) {
-            // Find end of multipart headers: blank line "\r\n\r\n"
             char *p = memmem(buf, got, "\r\n\r\n", 4);
-            if (!p) continue;  // headers larger than BUF - unlikely
+            if (!p) continue;
             int hdr_len = (p + 4) - buf;
             data = p + 4;
             len = got - hdr_len;
             past_headers = true;
         }
 
-        // Merge new chunk into [tail | data], write all but the last
-        // TAIL_RESERVE bytes (which may contain the closing boundary).
         size_t total = tail_len + len;
         size_t hold  = total > TAIL_RESERVE ? TAIL_RESERVE : total;
         size_t writ  = total - hold;
 
-        // Write from tail first, then from data.
         if (writ > 0) {
             size_t from_tail = writ < tail_len ? writ : tail_len;
             if (from_tail > 0) {
@@ -200,9 +533,7 @@ static esp_err_t update_post(httpd_req_t *req)
             }
         }
 
-        // Now refill tail with the leftover bytes.
         if (len > 0) {
-            // Make room.
             if (tail_len + (size_t)len > TAIL_RESERVE) {
                 size_t drop = tail_len + len - TAIL_RESERVE;
                 memmove(tail, tail + drop, tail_len - drop);
@@ -215,7 +546,6 @@ static esp_err_t update_post(httpd_req_t *req)
 
     free(buf);
 
-    // tail still contains the trailing boundary; discard it.
     if (esp_ota_end(handle) != ESP_OK ||
         esp_ota_set_boot_partition(part) != ESP_OK) {
         httpd_resp_send_500(req);
@@ -244,17 +574,27 @@ esp_err_t web_ota_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 8;
+    cfg.max_uri_handlers = 20;
 
     httpd_handle_t srv = NULL;
     esp_err_t err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) return err;
 
     static const httpd_uri_t routes[] = {
-        { .uri = "/",            .method = HTTP_GET,  .handler = root_get },
-        { .uri = "/serverIndex", .method = HTTP_GET,  .handler = server_index_get },
-        { .uri = "/colorPicker", .method = HTTP_GET,  .handler = color_get },
-        { .uri = "/update",      .method = HTTP_POST, .handler = update_post },
+        { .uri = "/",                  .method = HTTP_GET,  .handler = root_get },
+        { .uri = "/app.css",           .method = HTTP_GET,  .handler = css_get },
+        { .uri = "/app.js",            .method = HTTP_GET,  .handler = js_get },
+        { .uri = "/api/status",        .method = HTTP_GET,  .handler = status_get },
+        { .uri = "/api/settings",      .method = HTTP_GET,  .handler = settings_get_handler },
+        { .uri = "/api/settings",      .method = HTTP_POST, .handler = settings_post_handler },
+        { .uri = "/api/alarms",        .method = HTTP_GET,  .handler = alarms_get_handler },
+        { .uri = "/api/alarms",        .method = HTTP_POST, .handler = alarms_post_handler },
+        { .uri = "/api/presets",       .method = HTTP_GET,  .handler = presets_get_handler },
+        { .uri = "/api/presets",       .method = HTTP_POST, .handler = presets_post_handler },
+        { .uri = "/api/preset/apply",  .method = HTTP_POST, .handler = preset_apply_handler },
+        { .uri = "/api/tz_list",       .method = HTTP_GET,  .handler = tz_list_handler },
+        { .uri = "/serverIndex",       .method = HTTP_GET,  .handler = server_index_get },
+        { .uri = "/update",            .method = HTTP_POST, .handler = update_post },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
         httpd_register_uri_handler(srv, &routes[i]);

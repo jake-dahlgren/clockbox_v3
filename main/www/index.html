@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clockbox</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <h1>Clockbox</h1>
+  <div id="status-bar">
+    <span class="led" id="led-wifi" title="WiFi"></span>
+    <span class="led" id="led-ntp" title="NTP"></span>
+    <span class="led" id="led-rtc" title="RTC"></span>
+    <span class="led" id="led-wx" title="Weather"></span>
+    <span class="led" id="led-ota" title="OTA"></span>
+    <span id="now-time"></span>
+    <span id="alarm-flag" class="alarm hidden">ALARM</span>
+  </div>
+</header>
+<nav>
+  <button data-tab="display">Display</button>
+  <button data-tab="alarms">Alarms</button>
+  <button data-tab="presets">Presets</button>
+  <button data-tab="location">Location</button>
+  <button data-tab="firmware">Firmware</button>
+</nav>
+<main>
+
+<section id="tab-display" class="tab">
+  <h2>Display</h2>
+  <label>Mode
+    <select id="display_mode">
+      <option value="0">Time + Weather</option>
+      <option value="1">Time only</option>
+      <option value="2">Time + Date</option>
+    </select>
+  </label>
+  <label>Brightness
+    <input type="range" id="brightness" min="1" max="5" step="1">
+    <output id="brightness_v"></output>
+  </label>
+  <label>Color
+    <input type="color" id="color">
+  </label>
+  <label><input type="checkbox" id="hide_status_leds"> Hide status LEDs</label>
+  <button id="save_display">Save</button>
+  <span class="saved" id="saved_display"></span>
+</section>
+
+<section id="tab-alarms" class="tab hidden">
+  <h2>Alarms</h2>
+  <p class="hint">Up to 7 alarms. Any button press dismisses a firing alarm.</p>
+  <table id="alarms_tbl">
+    <thead>
+      <tr><th>#</th><th>On</th><th>Time</th><th>S</th><th>M</th><th>T</th><th>W</th><th>T</th><th>F</th><th>S</th><th>Message (max 64)</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <button id="save_alarms">Save</button>
+  <span class="saved" id="saved_alarms"></span>
+</section>
+
+<section id="tab-presets" class="tab hidden">
+  <h2>Presets</h2>
+  <table id="presets_tbl">
+    <thead>
+      <tr><th>#</th><th>Name</th><th>Mode</th><th>Color</th><th>Hide LEDs</th><th>Bright</th><th></th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <button id="save_presets">Save</button>
+  <span class="saved" id="saved_presets"></span>
+</section>
+
+<section id="tab-location" class="tab hidden">
+  <h2>Location &amp; Time Zone</h2>
+  <label>City <input type="text" id="owm_city" maxlength="47"></label>
+  <label>State <input type="text" id="owm_state" maxlength="7" placeholder="WI"></label>
+  <label>Time zone <select id="tz_id"></select></label>
+  <button id="save_location">Save</button>
+  <span class="saved" id="saved_location"></span>
+</section>
+
+<section id="tab-firmware" class="tab hidden">
+  <h2>Firmware</h2>
+  <p>Use <a href="/serverIndex">/serverIndex</a> to upload a new image (HTTP Basic auth required).</p>
+</section>
+
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

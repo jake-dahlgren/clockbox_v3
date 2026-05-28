@@ -32,6 +32,7 @@
 
 #include "fonts/FreeSans9pt7b_mod.h"
 #include "fonts/FreeSansBold12pt7b.h"
+#include "fonts/Picopixel.h"
 
 static const char *TAG = "display";
 
@@ -52,6 +53,15 @@ static void format_time(char *out, size_t n, const struct tm *tm)
 {
     strftime(out, n, "%I:%M", tm);
     if (out[0] == '0') out[0] = ' ';
+}
+
+static void format_date(char *out, size_t n, const struct tm *tm)
+{
+    // "%a %b %e" -> "Wed May 27". %e pads single-digit day with a space;
+    // collapse the double space for a tighter render.
+    strftime(out, n, "%a %b %e", tm);
+    char *dbl = strstr(out, "  ");
+    if (dbl) memmove(dbl, dbl + 1, strlen(dbl));
 }
 
 static uint16_t time_color_for(uint8_t bright)
@@ -80,11 +90,11 @@ static uint16_t weather_color_for(uint8_t bright)
 
 void display_init(void)
 {
-    g_state.brightness = 5;
-    g_state.hide_weather = false;
-    g_state.hide_status_leds = false;
-    // Default dynamic color: deep purple (matches v2 default 0x100119).
-    g_state.dynamic_color = RGB565(0x10, 0x01, 0x19);
+    // brightness / display_mode / hide_status_leds / dynamic_color are
+    // owned by settings.c (loaded from NVS before this runs in app_main).
+    // Initialize only the runtime-only fields here.
+    g_state.alarm_active = false;
+    g_state.alarm_message[0] = '\0';
     strcpy(g_state.weather_text, "Weather Report - look out window.");
     strcpy(g_state.time_text, "--:--");
 
@@ -134,13 +144,31 @@ void display_render(void)
 
     panel_clear();
 
+    // ---- Alarm overlay: takes over the panel until dismissed ----------
+    if (g_state.alarm_active) {
+        int64_t now_us = esp_timer_get_time();
+        int dx = (int)(((now_us - s_scroll_t0_us) *
+                        SCROLL_SPEED_PX_PER_S) / 1000000);
+        int scroll_x = s_scroll_start_x - dx;
+        uint16_t alarm_color = RGB565(0xFF, 0x00, 0x00);
+        gfx_draw_string(&FreeSans9pt7b, scroll_x, 22,
+                        g_state.alarm_message, alarm_color);
+        int w = gfx_text_width(&FreeSans9pt7b, g_state.alarm_message);
+        if (scroll_x + w < 0) {
+            s_scroll_start_x = CB_MATRIX_WIDTH - 2;
+            s_scroll_t0_us = now_us;
+        }
+        panel_flip();
+        return;
+    }
+
     // ---- Time (FreeSansBold12pt7b) -------------------------------------
-    int time_y = g_state.hide_weather ? 24 : 16;
+    int time_y = (g_state.display_mode == CB_DISPLAY_TIME_ONLY) ? 24 : 16;
     gfx_draw_string(&FreeSansBold12pt7b, 1, time_y,
                     g_state.time_text, time_color_for(b));
 
-    // ---- Weather scroll (FreeSans9pt7b_mod) ----------------------------
-    if (!g_state.hide_weather) {
+    // ---- Mode-specific bottom row --------------------------------------
+    if (g_state.display_mode == CB_DISPLAY_TIME_WEATHER) {
         int64_t now_us = esp_timer_get_time();
         int dx = (int)(((now_us - s_scroll_t0_us) *
                         SCROLL_SPEED_PX_PER_S) / 1000000);
@@ -152,9 +180,25 @@ void display_render(void)
             s_scroll_start_x = CB_MATRIX_WIDTH - 2;
             s_scroll_t0_us = now_us;
         }
+    } else if (g_state.display_mode == CB_DISPLAY_TIME_DATE) {
+        // Static date below the time, rendered with Picopixel (~5 px tall,
+        // ~4 px advance) so "Wed May 27"-style strings fit in 64 px.
+        struct tm tm;
+        char date_buf[16];
+        date_buf[0] = '\0';
+        if (time_sync_localtime(&tm)) {
+            format_date(date_buf, sizeof(date_buf), &tm);
+        }
+        int w = gfx_text_width(&Picopixel, date_buf);
+        int x = (CB_MATRIX_WIDTH - w) / 2;
+        if (x < 0) x = 0;
+        gfx_draw_string(&Picopixel, x, 30,
+                        date_buf, weather_color_for(b));
+        // Keep scroll baseline reset so re-entering weather mode starts off-screen.
+        s_scroll_start_x = CB_MATRIX_WIDTH - 2;
+        s_scroll_t0_us = esp_timer_get_time();
     } else {
-        // While hidden, reset baseline so the message starts off-screen
-        // when the user toggles weather back on.
+        // TIME_ONLY: nothing below the time.
         s_scroll_start_x = CB_MATRIX_WIDTH - 2;
         s_scroll_t0_us = esp_timer_get_time();
     }

@@ -4,10 +4,15 @@
 #include <stdbool.h>
 #include <time.h>
 
-// Apply the POSIX TZ from Kconfig (CLOCKBOX_POSIX_TZ). Safe to call before
-// any time source is available, so that an RTC-seeded clock is also
+// Apply the POSIX TZ from settings (falls back to CONFIG_CLOCKBOX_POSIX_TZ
+// when the settings blob has not been populated). Safe to call before any
+// time source is available, so that an RTC-seeded clock is also
 // interpreted in local time.
 void time_sync_apply_tz(void);
+
+// Re-read TZ from settings and apply it. Used when the web UI updates the
+// timezone setting at runtime.
+void time_sync_reapply_tz(void);
 
 // Callback invoked after each successful SNTP sync. The RTC module
 // registers one of these to write fresh wall time back to hardware.

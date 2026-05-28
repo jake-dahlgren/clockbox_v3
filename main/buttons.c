@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "buttons.h"
 
+#include "alarms.h"
 #include "app_state.h"
 #include "board_pins.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "settings.h"
 
 static const char *TAG = "buttons";
 
@@ -45,23 +47,56 @@ static bool edge(int pin, int *last)
     return pressed;
 }
 
+static void commit_to_settings(void)
+{
+    clockbox_settings_t *s = settings_get_mut();
+    s->brightness       = g_state.brightness;
+    s->display_mode     = (uint8_t)g_state.display_mode;
+    s->hide_status_leds = g_state.hide_status_leds ? 1 : 0;
+    s->dynamic_color    = g_state.dynamic_color;
+    s->active_preset    = -1;  // manual change deselects preset
+    settings_mark_dirty();
+}
+
 static void task(void *arg)
 {
     (void)arg;
     int last2 = 1, last3 = 1, last4 = 1;
     for (;;) {
-        if (edge(CB_PIN_BUTTON_FOUR, &last4)) {
+        bool e4 = edge(CB_PIN_BUTTON_FOUR, &last4);
+        bool e3 = edge(CB_PIN_BUTTON_THREE, &last3);
+        bool e2 = edge(CB_PIN_BUTTON_TWO, &last2);
+
+        // Any button press while an alarm is active dismisses without
+        // running its normal handler.
+        if (g_state.alarm_active && (e2 || e3 || e4)) {
+            alarms_dismiss();
+            vTaskDelay(pdMS_TO_TICKS(40));
+            continue;
+        }
+
+        if (e4) {
             uint8_t b = g_state.brightness;
             b = (b <= 1) ? 5 : (b - 1);
             g_state.brightness = b;
             ESP_LOGI(TAG, "brightness -> %u", b);
+            commit_to_settings();
         }
-        if (edge(CB_PIN_BUTTON_THREE, &last3)) {
+        if (e3) {
             g_state.hide_status_leds = !g_state.hide_status_leds;
+            commit_to_settings();
         }
-        if (edge(CB_PIN_BUTTON_TWO, &last2)) {
-            g_state.hide_weather = !g_state.hide_weather;
+        if (e2) {
+            // Cycle: TIME_WEATHER -> TIME_DATE -> TIME_ONLY -> repeat
+            switch (g_state.display_mode) {
+                case CB_DISPLAY_TIME_WEATHER: g_state.display_mode = CB_DISPLAY_TIME_DATE;    break;
+                case CB_DISPLAY_TIME_DATE:    g_state.display_mode = CB_DISPLAY_TIME_ONLY;    break;
+                default:                      g_state.display_mode = CB_DISPLAY_TIME_WEATHER; break;
+            }
+            ESP_LOGI(TAG, "display_mode -> %d", (int)g_state.display_mode);
+            commit_to_settings();
         }
+
         vTaskDelay(pdMS_TO_TICKS(40));  // ~25 Hz poll = adequate debounce
     }
 }

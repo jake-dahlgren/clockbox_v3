@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+//
+// Persistent settings store. A single versioned blob is kept in NVS
+// namespace "cbox" under key "cfg". Writes are debounced: callers mark
+// settings dirty after mutating fields, and a low-priority task flushes
+// to flash 5 seconds after the last change (and only if the bytes
+// actually differ from what is already on disk) to limit flash wear.
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "app_state.h"
+
+#define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
+#define CB_SETTINGS_VERSION    1
+#define CB_NUM_ALARMS          7
+#define CB_NUM_PRESETS         4
+#define CB_ALARM_MSG_LEN       65   // 64 chars + NUL
+#define CB_PRESET_NAME_LEN     16
+#define CB_OWM_CITY_LEN        48
+#define CB_OWM_STATE_LEN       8
+#define CB_TZ_ID_LEN           32
+#define CB_POSIX_TZ_LEN        48
+
+typedef struct {
+    uint8_t enabled;          // 0/1
+    uint8_t hour;             // 0..23
+    uint8_t minute;           // 0..59
+    uint8_t days_mask;        // bit0=Sun .. bit6=Sat
+    char    message[CB_ALARM_MSG_LEN];
+    uint8_t _pad[3];
+} cb_alarm_t;
+
+typedef struct {
+    char     name[CB_PRESET_NAME_LEN];
+    uint16_t color;           // RGB565
+    uint8_t  display_mode;    // display_mode_t
+    uint8_t  hide_status_leds;
+    uint8_t  brightness;      // 1..5; 0 == "don't touch"
+    uint8_t  _pad[3];
+} cb_preset_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;            // sizeof(this struct) for sanity
+
+    uint8_t  brightness;      // 1..5
+    uint8_t  display_mode;    // display_mode_t
+    uint8_t  hide_status_leds;
+    uint8_t  _pad0;
+    uint16_t dynamic_color;   // RGB565
+    int8_t   active_preset;   // -1 = none, else 0..3
+    uint8_t  _pad1;
+
+    char     owm_city [CB_OWM_CITY_LEN];
+    char     owm_state[CB_OWM_STATE_LEN];
+    char     tz_id    [CB_TZ_ID_LEN];   // human label, e.g. "US/Central"
+    char     posix_tz [CB_POSIX_TZ_LEN];
+
+    cb_alarm_t  alarms [CB_NUM_ALARMS];
+    cb_preset_t presets[CB_NUM_PRESETS];
+
+    uint32_t crc32;           // CRC32 over all preceding bytes
+} clockbox_settings_t;
+
+// Load settings blob from NVS. On bad magic / version / CRC, populate
+// from Kconfig defaults. Always returns valid contents.
+void settings_load(void);
+
+// Pointer to the in-RAM authoritative copy. Read-only for callers other
+// than the settings module; mutate via settings_get_mut() then
+// settings_mark_dirty(), or via the higher-level helpers below.
+const clockbox_settings_t *settings_get(void);
+
+// Mutable pointer. Caller is responsible for calling settings_mark_dirty()
+// after editing.
+clockbox_settings_t *settings_get_mut(void);
+
+// Schedule a flash write after the 5 s debounce window. Cheap to call
+// repeatedly; the actual write happens at most once per debounce window
+// and only if the bytes differ from what is already on flash.
+void settings_mark_dirty(void);
+
+// Push current settings into g_state (display_mode, brightness, color,
+// hide_status_leds). Called once during boot, and any time a preset is
+// applied.
+void settings_apply_to_state(void);
+
+// Start the background debounce-and-flush task. Idempotent.
+void settings_start_task(void);

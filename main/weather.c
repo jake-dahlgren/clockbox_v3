@@ -11,6 +11,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
+#include "settings.h"
 
 static const char *TAG = "weather";
 
@@ -48,10 +49,23 @@ bool weather_update(void)
         return false;
     }
 
+    // Build "City,ST,US" query from runtime settings (falling back to the
+    // Kconfig default seeded into the settings blob at first boot). We do
+    // not URL-encode spaces here; OWM accepts a literal space, and the
+    // settings UI rejects characters that would actually need escaping.
+    const clockbox_settings_t *cfg_st = settings_get();
+    char location[CB_OWM_CITY_LEN + CB_OWM_STATE_LEN + 8];
+    if (cfg_st->owm_state[0]) {
+        snprintf(location, sizeof(location), "%s,%s,US",
+                 cfg_st->owm_city, cfg_st->owm_state);
+    } else {
+        snprintf(location, sizeof(location), "%s", cfg_st->owm_city);
+    }
+
     char url[256];
     snprintf(url, sizeof(url),
              "http://api.openweathermap.org/data/2.5/weather?q=%s&APPID=%s&units=imperial",
-             CONFIG_CLOCKBOX_OWM_LOCATION, CONFIG_CLOCKBOX_OWM_API_KEY);
+             location, CONFIG_CLOCKBOX_OWM_API_KEY);
 
     char *body = malloc(MAX_RESP);
     if (!body) return false;

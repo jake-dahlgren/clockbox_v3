@@ -11,6 +11,8 @@ idf_component_register(
         "gfx_text.c"
         "web_ota.c"
         "rtc.c"
+        "settings.c"
+        "alarms.c"
     INCLUDE_DIRS
         "."
     PRIV_REQUIRES
@@ -31,4 +33,8 @@ idf_component_register(
         esp_timer
         json
         ESP32-HUB75-MatrixPanel-DMA
+    EMBED_TXTFILES
+        "www/index.html"
+        "www/app.css"
+        "www/app.js"
 )
