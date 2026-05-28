@@ -6,6 +6,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+typedef enum {
+    CB_DISPLAY_TIME_WEATHER = 0, // time + scrolling weather (default)
+    CB_DISPLAY_TIME_ONLY    = 1, // time only, centered
+    CB_DISPLAY_TIME_DATE    = 2, // time + static date below
+} display_mode_t;
+
 typedef struct {
     bool wifi_connected;
     bool ntp_synced;
@@ -15,10 +21,16 @@ typedef struct {
     bool ota_ready;
 
     // User-toggled display state
-    bool hide_weather;
+    display_mode_t display_mode;
     bool hide_status_leds;
     uint8_t brightness;       // 1..5
     uint16_t dynamic_color;   // RGB565
+
+    // Alarm overlay state: when alarm_active is true the display module
+    // scrolls alarm_message in place of the normal layout, and any button
+    // press dismisses (without triggering its normal handler).
+    bool alarm_active;
+    char alarm_message[80];
 
     // Latest formatted strings (display module consumes)
     char weather_text[160];

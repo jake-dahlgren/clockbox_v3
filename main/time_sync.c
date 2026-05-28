@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_sntp.h"
 #include "sdkconfig.h"
+#include "settings.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,10 +31,19 @@ void time_sync_apply_tz(void)
 {
     // POSIX TZ string (e.g. "CST6CDT,M3.2.0,M11.1.0") encodes the standard
     // offset and the DST switchover rules, so localtime() handles DST for
-    // us without any per-year reconfiguration.
-    setenv("TZ", CONFIG_CLOCKBOX_POSIX_TZ, 1);
+    // us without any per-year reconfiguration. Source from runtime
+    // settings, which are seeded from CONFIG_CLOCKBOX_POSIX_TZ on first
+    // boot.
+    const char *tz = settings_get()->posix_tz;
+    if (!tz || !tz[0]) tz = CONFIG_CLOCKBOX_POSIX_TZ;
+    setenv("TZ", tz, 1);
     tzset();
-    ESP_LOGI(TAG, "TZ=%s", CONFIG_CLOCKBOX_POSIX_TZ);
+    ESP_LOGI(TAG, "TZ=%s", tz);
+}
+
+void time_sync_reapply_tz(void)
+{
+    time_sync_apply_tz();
 }
 
 void time_sync_set_callback(time_sync_cb_t cb)
