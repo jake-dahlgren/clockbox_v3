@@ -12,6 +12,8 @@ to ESP-IDF 5.5.
 | Feature | Status |
 | ------- | ------ |
 | WiFi STA + auto-reconnect | done |
+| Up to 4 saved WiFi networks, tried in slot order | done |
+| SoftAP captive setup page when no known network reachable | done |
 | SNTP time sync (`pool.ntp.org`) | done |
 | OpenWeatherMap fetch + JSON parse + scrolling text | done |
 | HUB75 64x32 LED matrix rendering (Adafruit-GFX font format) | done |
@@ -74,7 +76,7 @@ main/
   colors.h              RGB565 helpers, status / time / weather palettes
   settings.[ch]         NVS-backed config blob (CRC32, versioned, debounced)
   alarms.[ch]           1 Hz scheduler, piezo chirp, dismiss API
-  wifi_sta.[ch]         STA bring-up, reconnect, WIFI_PS_NONE
+  wifi_sta.[ch]         Multi-network manager + SoftAP provisioning fallback
   time_sync.[ch]        SNTP + POSIX TZ (live-reapply for runtime TZ change)
   rtc.[ch]              External I2C RTC backup (DS3231 / PCF8523)
   weather.[ch]          OpenWeatherMap HTTP + cJSON (reads city/state from settings)
@@ -86,7 +88,9 @@ main/
   gfx_text.[ch]         1bpp glyph rasterizer
   fonts/                FreeSansBold12pt7b, FreeSans9pt7b_mod, Picopixel (date)
   web_ota.[ch]          mDNS + SPA serving + JSON config API + OTA upload
-  www/                  index.html / app.css / app.js (embedded via EMBED_TXTFILES)
+  www/                  index.html / app.css / app.js / setup.html
+                        (embedded via EMBED_TXTFILES; setup.html is the
+                        standalone WiFi-provisioning page served in AP mode)
 components/
   ESP32-HUB75-MatrixPanel-DMA/   vendored, gitignored (see Build below)
 ```
@@ -129,7 +133,13 @@ at `http://<hostname>.local/`. The Kconfig values are only re-read if
 the NVS blob is missing or fails its CRC check (e.g. first flash, or
 after `idf.py erase-flash`).
 
-- `CLOCKBOX_WIFI_SSID` / `CLOCKBOX_WIFI_PASSWORD` &mdash; compile-time only
+- `CLOCKBOX_WIFI_SSID` / `CLOCKBOX_WIFI_PASSWORD` &mdash; **first-boot default**;
+  seed the very first saved-network slot. After that, networks are managed
+  entirely from the web UI (see *WiFi networks* below) and the Kconfig
+  values are only consulted again after `idf.py erase-flash` or a settings
+  blob corruption.
+- `CLOCKBOX_AP_SSID` (default `clockbox-setup`) &mdash; SSID of the open
+  SoftAP that comes up when no saved network can be joined
 - `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`) &mdash; compile-time only
 - `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>) &mdash; compile-time only
 - `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`) &mdash; **default**;
@@ -139,10 +149,42 @@ after `idf.py erase-flash`).
   immediately without reboot. DST transitions are handled by libc.
 - `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD` &mdash; compile-time only
 
-Display mode, brightness, dynamic color, status-LED visibility, alarms
-and presets are stored entirely in NVS (no Kconfig knob).
+Display mode, brightness, dynamic color, status-LED visibility, alarms,
+presets, and WiFi networks are stored entirely in NVS (no Kconfig knob).
 
 ## Runtime
+
+### WiFi networks
+
+The device remembers up to **4 WiFi networks** in the persistent settings
+blob. On boot, the WiFi manager walks the populated slots in slot order
+and tries to associate with each (~15 s timeout per slot). On success it
+stays associated and the driver auto-reconnects across transient drops;
+on a hard disconnect the manager re-walks the slot list.
+
+If no saved network can be joined, the device drops into **AP
+provisioning mode**:
+
+- Brings up an open SoftAP named `CONFIG_CLOCKBOX_AP_SSID`
+  (default `clockbox-setup`) at `http://192.168.4.1/`
+- Serves a lightweight standalone setup page (`setup.html`) with a scan
+  button and SSID/password form
+- Every 60 s scans for any saved SSID in range, and immediately
+  attempts to associate when one appears (so the device auto-recovers
+  the moment a known AP comes back up - no reboot needed)
+- Also reacts immediately to a save from the setup page
+
+The full SPA's **WiFi** tab (visible once the device is on the LAN)
+shows the four slots, an *Enabled* toggle and a *Forget* button per
+slot, a *Scan* button, and a **Change Password** UX: existing slots
+show the SSID but never the password, and the password input is gated
+behind a button click so saving without touching it leaves the stored
+password unchanged.
+
+**Recovery hatch:** holding **BUTTON_FOUR** at boot forces the device
+straight to AP provisioning mode, skipping the STA attempt. Use this if
+all saved networks are unreachable and you don't want to wait for the
+fallback.
 
 ### Display modes
 
@@ -206,7 +248,11 @@ auth.
 | `/api/alarms`      | GET / POST | Array of 7 alarms |
 | `/api/presets`     | GET / POST | Array of 4 presets |
 | `/api/preset/apply?n=N` | POST | Apply preset N (0..3) to live state |
+| `/api/wifi`        | GET / POST | Saved networks list; passwords are **never** returned (only a `has_password` flag). POST: `null`/missing password preserves the stored value; `""` clears it (open network); non-empty replaces it. Empty SSID + `in_use:false` erases a slot. |
+| `/api/wifi/scan`   | POST | Trigger a station scan and return visible SSIDs |
+| `/api/wifi/forget?n=N` | POST | Erase slot N (0..3) |
 | `/api/tz_list`     | GET  | Hardcoded US time-zone table |
+| `/setup`           | GET  | Standalone WiFi setup page (also served at `/` while in AP mode) |
 | `/serverIndex`     | GET  | Firmware upload form (HTTP Basic auth) |
 | `/update`          | POST | OTA upload (HTTP Basic auth) |
 
@@ -251,6 +297,10 @@ When enabled, the leftmost column of the display shows five status pixels:
 - On bad magic / version / size / CRC the loader regenerates defaults from
   the Kconfig values - that is the only time the compile-time defaults
   are consulted at runtime.
+- The blob is versioned; a v1 -> v2 migration (adds the `wifi_nets[4]`
+  array) preserves user data (alarms, presets, location, color, etc.)
+  and seeds WiFi slot 0 from the Kconfig SSID/PW, so upgrading firmware
+  in place does not wipe configuration.
 
 ## Next steps
 
