@@ -16,12 +16,15 @@ to ESP-IDF 5.5.
 | SoftAP captive setup page when no known network reachable | done |
 | SNTP time sync (`pool.ntp.org`) | done |
 | OpenWeatherMap fetch + JSON parse + scrolling text | done |
+| Configurable scroll fields (16 selectable, persisted bitmask) | done |
 | HUB75 64x32 LED matrix rendering (Adafruit-GFX font format) | done |
 | Three display modes: time+weather / time only / time+date | done |
 | Three user buttons (brightness / status LEDs / mode cycle) | done |
 | Up to 7 weekly alarms with per-DOW schedule and scrolling message | done |
 | Up to 4 saved color / mode presets, one-click apply | done |
 | Single-page web UI (JSON API) for all runtime configuration | done |
+| Runtime-editable hostname (mDNS) and OWM API key | done |
+| Web-triggered reboot and factory reset (text-confirm) | done |
 | Runtime-configurable OWM city/state and US time zone | done |
 | Settings persisted in NVS with 5s debounce (limits flash wear) | done |
 | Piezo boot beep + alarm chirp (LEDC PWM) | done |
@@ -140,8 +143,13 @@ after `idf.py erase-flash`).
   blob corruption.
 - `CLOCKBOX_AP_SSID` (default `clockbox-setup`) &mdash; SSID of the open
   SoftAP that comes up when no saved network can be joined
-- `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`) &mdash; compile-time only
-- `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>) &mdash; compile-time only
+- `CLOCKBOX_HOSTNAME` (mDNS, default `clockbox` -> `clockbox.local`) &mdash;
+  **first-boot default**; editable from the *Advanced* tab. Hostname
+  changes take effect after the next reboot.
+- `CLOCKBOX_OWM_API_KEY` (free key from <https://openweathermap.org>) &mdash;
+  **first-boot default**; editable from the *Advanced* tab. The stored
+  value is never returned to the client (the API only reports
+  `has_owm_api_key: true/false`).
 - `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`) &mdash; **default**;
   city and state are editable at runtime (US country assumed)
 - `CLOCKBOX_POSIX_TZ` (default `CST6CDT,M3.2.0,M11.1.0` for US Central) &mdash;
@@ -150,7 +158,8 @@ after `idf.py erase-flash`).
 - `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD` &mdash; compile-time only
 
 Display mode, brightness, dynamic color, status-LED visibility, alarms,
-presets, and WiFi networks are stored entirely in NVS (no Kconfig knob).
+presets, WiFi networks, hostname, OWM API key, and the weather-scroll
+field mask are stored entirely in NVS (no Kconfig knob).
 
 ## Runtime
 
@@ -198,6 +207,45 @@ Three layouts, switched via the web UI or by cycling Button TWO:
 
 The last mode is persisted to NVS and restored on the next boot.
 
+### Weather scroll
+
+The *Weather* tab in the web UI lets you pick which OpenWeatherMap fields
+appear in the scrolling text. Fields render in a fixed order (the order
+listed below); fields are joined by a comma + space. Fields whose source data the API
+omits in a given response (e.g. the `rain` block on a dry day) are
+silently skipped even if checked, so the scroll stays clean.
+
+Units are imperial throughout (F, mph, miles); pressure stays hPa and
+precipitation stays mm/h because OpenWeatherMap only provides those units.
+Sunrise/sunset are rendered in the **location's** local time using the
+`timezone` offset from the API response, independent of the device TZ.
+
+| Bit | Field          | Example         |
+| --- | -------------- | --------------- |
+| 0   | Temperature    | `72°F`          |
+| 1   | Conditions     | `partly cloudy` |
+| 2   | Feels like     | `FL:70°F`       |
+| 3   | Low (current)  | `Lo:65°F`       |
+| 4   | High (current) | `Hi:78°F`       |
+| 5   | Humidity       | `Hum:60%`       |
+| 6   | Pressure       | `1021hPa`       |
+| 7   | Visibility     | `Vis:6.2mi`     |
+| 8   | Wind           | `Wind:5mph N`   |
+| 9   | Wind gust      | `Gust:8mph`     |
+| 10  | Cloudiness     | `Clouds:83%`    |
+| 11  | Rain (1h)      | `Rain:2.7mm/h`  |
+| 12  | Snow (1h)      | `Snow:1.0mm/h`  |
+| 13  | Sunrise        | `Sunrise:6:13`  |
+| 14  | Sunset         | `Sunset:7:42`   |
+| 15  | City name      | `Province of Turin` |
+
+Defaults match the pre-configurable behavior (bits 0, 1, 2, 8 = temp,
+conditions, feels-like, wind). Bit positions are **stable forever** so
+the persisted mask survives firmware upgrades that add new entries to
+the end of the catalog. Saving from the web UI re-renders the scroll
+immediately from the cached last OWM response &mdash; no extra HTTP call
+and no waiting for the next 10-minute poll.
+
 ### Alarms
 
 Up to **7** independent alarms, each with:
@@ -235,16 +283,16 @@ last press to reduce flash wear.
 
 Reachable at `http://<hostname>.local/` once WiFi is up. A single-page
 app (embedded in firmware via `EMBED_TXTFILES`) provides tabs for
-Display, Alarms, Presets, Location and Firmware. All JSON endpoints are
-open on the LAN; only the firmware-upload endpoints require HTTP Basic
-auth.
+Display, Alarms, Presets, Location, Weather, WiFi, Advanced and
+Firmware. All JSON endpoints are open on the LAN; only the firmware-
+upload endpoints require HTTP Basic auth.
 
 | Path | Method | Purpose |
 | ---- | ------ | ------- |
 | `/`                | GET  | Single-page UI |
 | `/app.css`, `/app.js` | GET | SPA assets (embedded) |
 | `/api/status`      | GET  | Live runtime flags, current time, mode, alarm state |
-| `/api/settings`    | GET / POST | Full persisted settings; POST does a partial merge |
+| `/api/settings`    | GET / POST | Full persisted settings + `weather_field_catalog`; POST does a partial merge. POSTing `weather_fields` re-renders the scroll immediately. |
 | `/api/alarms`      | GET / POST | Array of 7 alarms |
 | `/api/presets`     | GET / POST | Array of 4 presets |
 | `/api/preset/apply?n=N` | POST | Apply preset N (0..3) to live state |
@@ -252,9 +300,35 @@ auth.
 | `/api/wifi/scan`   | POST | Trigger a station scan and return visible SSIDs |
 | `/api/wifi/forget?n=N` | POST | Erase slot N (0..3) |
 | `/api/tz_list`     | GET  | Hardcoded US time-zone table |
+| `/api/reboot`      | POST | Soft-reboot the device (used by the Advanced tab) |
+| `/api/factory_reset` | POST | Erase NVS and reboot. Body must contain `{"confirm":"CONFIRM"}` |
 | `/setup`           | GET  | Standalone WiFi setup page (also served at `/` while in AP mode) |
 | `/serverIndex`     | GET  | Firmware upload form (HTTP Basic auth) |
 | `/update`          | POST | OTA upload (HTTP Basic auth) |
+
+### Advanced tab
+
+The *Advanced* tab in the web UI exposes settings that previously
+required a rebuild or a physical re-flash:
+
+- **mDNS hostname** &mdash; letters, digits and hyphens only; lowercased
+  and trimmed of leading/trailing hyphens server-side. Used for both
+  mDNS (`<hostname>.local`) and the DHCP client name. **Takes effect
+  after the next reboot** because mDNS and `esp_netif` are configured
+  once at startup; a Reboot button is provided on the same tab.
+- **OpenWeatherMap API key** &mdash; the currently stored key is never
+  returned by the API (only a `has_owm_api_key` boolean), so the UI
+  shows *Change API Key* over the existing value rather than
+  pre-populating an input. Leaving the field blank when saving keeps
+  the existing key unchanged; submitting an explicit empty string
+  clears it.
+- **Reboot** &mdash; two-step confirm, then POST to `/api/reboot`. The
+  display blanks for a few seconds while the device comes back up.
+- **Factory Reset** &mdash; type-`CONFIRM` confirm, then POST to
+  `/api/factory_reset` with `{"confirm":"CONFIRM"}`. Erases the entire
+  NVS partition (settings, alarms, presets, WiFi networks, hostname,
+  API key) and reboots; the device comes back up exactly as if freshly
+  flashed (Kconfig defaults reseed slot 0 if WiFi creds are baked in).
 
 ### Status LEDs
 
@@ -298,9 +372,12 @@ When enabled, the leftmost column of the display shows five status pixels:
   the Kconfig values - that is the only time the compile-time defaults
   are consulted at runtime.
 - The blob is versioned; a v1 -> v2 migration (adds the `wifi_nets[4]`
-  array) preserves user data (alarms, presets, location, color, etc.)
-  and seeds WiFi slot 0 from the Kconfig SSID/PW, so upgrading firmware
-  in place does not wipe configuration.
+  array), a v2 -> v3 migration (adds `hostname` and `owm_api_key`), and a
+  v3 -> v4 migration (adds the `weather_fields` scroll-field bitmask)
+  preserve user data (alarms, presets, location, color, WiFi, API key,
+  etc.) and seed each newly-introduced field from its Kconfig default
+  (or `CB_WX_DEFAULT_FIELDS` for the weather mask), so upgrading
+  firmware in place does not wipe configuration.
 
 ## Next steps
 
