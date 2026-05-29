@@ -38,3 +38,7 @@ hr { border: 0; border-top: 1px solid #333; margin: 18px 0; }
 #factory_confirm_row { margin: 8px 0; }
 #factory_confirm_row input { margin-right: 8px; }
 code { background: #222; padding: 1px 4px; border-radius: 2px; }
+
+.wx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px 16px; margin: 12px 0; }
+.wx-grid .wx-field { margin: 0; display: flex; align-items: center; gap: 6px; }
+.wx-grid .wx-field > * { margin-left: 0; }

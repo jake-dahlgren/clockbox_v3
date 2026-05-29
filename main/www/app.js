@@ -351,4 +351,35 @@ $('factory_confirm').addEventListener('click', async () => {
 });
 document.querySelector('nav button[data-tab=advanced]').addEventListener('click', loadAdvanced);
 
+// ----- weather tab -----
+async function loadWeather() {
+  const s = await (await fetch('/api/settings')).json();
+  // weather_fields is a uint32 on the wire; JS bitwise is signed-32 so
+  // coerce through >>> 0 when reconstructing.
+  const mask = (s.weather_fields || 0) >>> 0;
+  const cat = s.weather_field_catalog || [];
+  const root = $('weather_fields_list');
+  root.innerHTML = '';
+  cat.forEach(f => {
+    const checked = ((mask >>> f.bit) & 1) ? 'checked' : '';
+    const label = document.createElement('label');
+    label.className = 'wx-field';
+    label.innerHTML = `<input type="checkbox" data-bit="${f.bit}" ${checked}> ${f.label}`;
+    root.appendChild(label);
+  });
+}
+$('save_weather').addEventListener('click', async () => {
+  let mask = 0 >>> 0;
+  document.querySelectorAll('#weather_fields_list input[type=checkbox]').forEach(cb => {
+    if (cb.checked) mask = (mask | (1 << +cb.dataset.bit)) >>> 0;
+  });
+  await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({weather_fields: mask}),
+  });
+  flash('saved_weather');
+});
+document.querySelector('nav button[data-tab=weather]').addEventListener('click', loadWeather);
+
 loadDisplay();

@@ -24,6 +24,7 @@
   <button data-tab="alarms">Alarms</button>
   <button data-tab="presets">Presets</button>
   <button data-tab="location">Location</button>
+  <button data-tab="weather">Weather</button>
   <button data-tab="wifi">WiFi</button>
   <button data-tab="advanced">Advanced</button>
   <button data-tab="firmware">Firmware</button>
@@ -85,6 +86,16 @@
   <span class="saved" id="saved_location"></span>
 </section>
 
+<section id="tab-weather" class="tab hidden">
+  <h2>Weather Scroll</h2>
+  <p class="hint">Select which fields appear in the scrolling weather text.
+    Fields are shown in a fixed order. Fields whose data the API omits
+    (e.g. <em>Rain</em> on a dry day) are silently skipped even if checked.</p>
+  <div id="weather_fields_list" class="wx-grid"></div>
+  <button id="save_weather">Save</button>
+  <span class="saved" id="saved_weather"></span>
+</section>
+
 <section id="tab-wifi" class="tab hidden">
   <h2>WiFi Networks</h2>
   <p class="hint">Up to 4 saved networks, tried in slot order. Passwords are
@@ -143,7 +154,7 @@
   <h3>Factory Reset</h3>
   <p class="hint danger-text"><strong>Warning:</strong> this erases all saved
     settings including alarms, presets, WiFi networks, hostname, and API
-    key. The device will reboot and behave as if freshly flashed.</p>
+    key. The device will reboot and behave as if freshly flashed. There is no going back...</p>
   <button id="factory_btn">Factory Reset</button>
   <div id="factory_confirm_row" class="hidden">
     <p class="hint">Type <strong>CONFIRM</strong> (all caps) and submit to

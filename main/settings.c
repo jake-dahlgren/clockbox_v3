@@ -78,6 +78,10 @@ static void seed_defaults(clockbox_settings_t *c)
     strlcpy(c->hostname,    CONFIG_CLOCKBOX_HOSTNAME,    sizeof(c->hostname));
     strlcpy(c->owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY, sizeof(c->owm_api_key));
 
+    // v4: configurable weather scroll fields; default mask matches the
+    // pre-configurable behavior (temp, description, feels-like, wind).
+    c->weather_fields = CB_WX_DEFAULT_FIELDS;
+
     // Seed WiFi slot 0 from compile-time Kconfig so the device can join the
     // user's network on first flash without needing the on-device setup
     // page. Empty SSID -> no seed (device will boot straight to AP-mode
@@ -133,6 +137,38 @@ void settings_load(void)
         return;
     }
 
+    // v3 migration: blob is exactly one trailing uint32_t (weather_fields)
+    // shorter than the v4 layout. Validate the v3 CRC, copy the prefix
+    // verbatim, and seed weather_fields from the default mask so behavior
+    // is byte-identical to the pre-configurable scroll.
+    {
+        const size_t v3_size =
+            offsetof(clockbox_settings_t, weather_fields) + sizeof(s_cfg.crc32);
+        if (err == ESP_OK && sz == v3_size) {
+            uint16_t stored_ver, stored_sz;
+            uint32_t stored_magic, stored_crc;
+            memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
+            memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
+            memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
+            memcpy(&stored_crc,   buf + (v3_size - sizeof(uint32_t)),           sizeof(stored_crc));
+            uint32_t calc_crc = esp_crc32_le(0, buf, v3_size - sizeof(uint32_t));
+            if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 3 &&
+                stored_sz == v3_size && stored_crc == calc_crc) {
+                memset(&s_cfg, 0, sizeof(s_cfg));
+                // Copy everything up to (but not including) weather_fields.
+                // _pad2 stays zeroed exactly as on disk.
+                memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, weather_fields));
+                s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
+                s_cfg.magic   = CB_SETTINGS_MAGIC;
+                s_cfg.version = CB_SETTINGS_VERSION;
+                s_cfg.size    = sizeof(s_cfg);
+                s_dirty_at_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "migrated settings v3 -> v4 (alarms/presets/wifi/api-key preserved)");
+                return;
+            }
+        }
+    }
+
     // v2 migration: blob is smaller than v3 because it lacks the trailing
     // hostname/owm_api_key fields. Compute the v2 logical size as
     // offsetof(hostname) + sizeof(crc32) and validate using the v2 CRC
@@ -159,11 +195,12 @@ void settings_load(void)
                         sizeof(s_cfg.hostname));
                 strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
                         sizeof(s_cfg.owm_api_key));
+                s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
                 s_cfg.magic   = CB_SETTINGS_MAGIC;
                 s_cfg.version = CB_SETTINGS_VERSION;
                 s_cfg.size    = sizeof(s_cfg);
                 s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v2 -> v3 (alarms/presets/wifi preserved)");
+                ESP_LOGI(TAG, "migrated settings v2 -> v4 (alarms/presets/wifi preserved)");
                 return;
             }
         }
@@ -205,12 +242,13 @@ void settings_load(void)
                     sizeof(s_cfg.hostname));
             strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
                     sizeof(s_cfg.owm_api_key));
+            s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
             s_cfg.magic   = CB_SETTINGS_MAGIC;
             s_cfg.version = CB_SETTINGS_VERSION;
             s_cfg.size    = sizeof(s_cfg);
-            // Force flush -> blob becomes v3 on disk on next debounce tick.
+            // Force flush -> blob becomes v4 on disk on next debounce tick.
             s_dirty_at_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "migrated settings v1 -> v3 (alarms/presets preserved)");
+            ESP_LOGI(TAG, "migrated settings v1 -> v4 (alarms/presets preserved)");
             return;
         }
     }

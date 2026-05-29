@@ -14,7 +14,7 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    3
+#define CB_SETTINGS_VERSION    4
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
 #define CB_NUM_WIFI            4
@@ -28,6 +28,36 @@
 #define CB_WIFI_PASS_LEN       65   // 64 chars + NUL (WPA2-PSK max)
 #define CB_HOSTNAME_LEN        33   // 32 chars + NUL (DNS label max)
 #define CB_OWM_API_KEY_LEN     48   // OWM keys are 32 hex chars; round up
+
+// Bit positions for the configurable weather scroll fields. Values are
+// PERSISTED in the settings blob (weather_fields bitmask) and must remain
+// stable across firmware versions. Append new entries; never renumber or
+// reuse a removed bit.
+typedef enum {
+    CB_WX_BIT_TEMP        = 0,
+    CB_WX_BIT_DESCRIPTION = 1,
+    CB_WX_BIT_FEELS_LIKE  = 2,
+    CB_WX_BIT_TEMP_MIN    = 3,
+    CB_WX_BIT_TEMP_MAX    = 4,
+    CB_WX_BIT_HUMIDITY    = 5,
+    CB_WX_BIT_PRESSURE    = 6,
+    CB_WX_BIT_VISIBILITY  = 7,
+    CB_WX_BIT_WIND        = 8,
+    CB_WX_BIT_WIND_GUST   = 9,
+    CB_WX_BIT_CLOUDS      = 10,
+    CB_WX_BIT_RAIN_1H     = 11,
+    CB_WX_BIT_SNOW_1H     = 12,
+    CB_WX_BIT_SUNRISE     = 13,
+    CB_WX_BIT_SUNSET      = 14,
+    CB_WX_BIT_CITY_NAME   = 15,
+} cb_wx_bit_t;
+
+// Default scroll content matches the pre-configurable behavior
+// (temperature, description, feels-like, wind).
+#define CB_WX_DEFAULT_FIELDS  ( (1u << CB_WX_BIT_TEMP)        \
+                              | (1u << CB_WX_BIT_DESCRIPTION) \
+                              | (1u << CB_WX_BIT_FEELS_LIKE)  \
+                              | (1u << CB_WX_BIT_WIND))
 
 typedef struct {
     uint8_t enabled;          // 0/1
@@ -84,7 +114,11 @@ typedef struct {
     // without any user action.
     char     hostname   [CB_HOSTNAME_LEN];
     char     owm_api_key[CB_OWM_API_KEY_LEN];
-    uint8_t  _pad2[3];         // align crc32 to 4 bytes
+    uint8_t  _pad2[3];         // align weather_fields/crc32 to 4 bytes
+
+    // Added in v4. Bitmask of cb_wx_bit_t fields included in the scrolling
+    // weather text. Seeded from CB_WX_DEFAULT_FIELDS on v3->v4 migration.
+    uint32_t weather_fields;
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;

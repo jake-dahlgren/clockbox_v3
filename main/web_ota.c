@@ -44,6 +44,7 @@
 #include "sdkconfig.h"
 #include "settings.h"
 #include "time_sync.h"
+#include "weather.h"
 #include "wifi_sta.h"
 
 static const char *TAG = "web";
@@ -310,9 +311,23 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "tz_id",            c->tz_id);
     cJSON_AddStringToObject(root, "posix_tz",         c->posix_tz);
     cJSON_AddStringToObject(root, "hostname",         c->hostname);
+    cJSON_AddNumberToObject(root, "weather_fields",   (double)c->weather_fields);
     // OWM API key is never returned to the client; only report whether
     // one is set so the UI can prompt accordingly.
     cJSON_AddBoolToObject(root,   "has_owm_api_key",  c->owm_api_key[0] != '\0');
+
+    // Static catalog of selectable weather scroll fields. Sent alongside
+    // the current mask so the UI can render the Weather tab without
+    // hardcoding the field list.
+    cJSON *wxcat = cJSON_AddArrayToObject(root, "weather_field_catalog");
+    for (size_t i = 0; i < weather_field_catalog_len(); ++i) {
+        const weather_field_info_t *info = weather_field_catalog_get(i);
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddNumberToObject(e, "bit",   info->bit);
+        cJSON_AddStringToObject(e, "id",    info->id);
+        cJSON_AddStringToObject(e, "label", info->label);
+        cJSON_AddItemToArray(wxcat, e);
+    }
 
     cJSON *al = cJSON_AddArrayToObject(root, "alarms");
     for (int i = 0; i < CB_NUM_ALARMS; ++i) cJSON_AddItemToArray(al, build_alarm(&c->alarms[i]));
@@ -393,12 +408,27 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
         strlcpy(s->owm_api_key, jkey->valuestring, sizeof(s->owm_api_key));
     }
 
+    // weather_fields: bitmask of cb_wx_bit_t entries. Accept as a JSON
+    // number; cast to uint32. If it changed, re-render the scroll from
+    // the cached OWM response so the user sees the new field set
+    // immediately instead of waiting for the next 10-minute poll.
+    bool wx_changed = false;
+    const cJSON *jwx = cJSON_GetObjectItemCaseSensitive(root, "weather_fields");
+    if (cJSON_IsNumber(jwx)) {
+        uint32_t nv = (uint32_t)jwx->valuedouble;
+        if (nv != s->weather_fields) {
+            s->weather_fields = nv;
+            wx_changed = true;
+        }
+    }
+
     // Manual changes deselect any active preset.
     s->active_preset = -1;
 
     cJSON_Delete(root);
     settings_mark_dirty();
     if (tz_changed) time_sync_reapply_tz();
+    if (wx_changed) weather_render();
     return send_ok(req);
 }
 
