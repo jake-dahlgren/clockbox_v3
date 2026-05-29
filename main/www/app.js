@@ -256,4 +256,99 @@ $('scan_wifi').addEventListener('click', async () => {
 });
 document.querySelector('nav button[data-tab=wifi]').addEventListener('click', loadWifi);
 
+// ----- advanced tab -----
+function renderApiKey(hasKey) {
+  const row = $('apikey_row');
+  if (hasKey) {
+    row.innerHTML = '<button type="button" id="apikey_change">Change API Key</button>' +
+      '<input type="text" id="apikey_input" class="hidden" maxlength="47" autocomplete="off">';
+    $('apikey_change').addEventListener('click', () => {
+      $('apikey_change').classList.add('hidden');
+      const inp = $('apikey_input');
+      inp.classList.remove('hidden');
+      inp.dataset.touched = '1';
+      inp.focus();
+    });
+  } else {
+    row.innerHTML = '<input type="text" id="apikey_input" maxlength="47" ' +
+      'autocomplete="off" placeholder="(not set)">';
+    $('apikey_input').dataset.touched = '1';
+  }
+}
+async function loadAdvanced() {
+  const s = await (await fetch('/api/settings')).json();
+  $('hostname').value = s.hostname || '';
+  renderApiKey(!!s.has_owm_api_key);
+  // reset transient confirm UI any time we (re)enter the tab
+  $('reboot_confirm_row').classList.add('hidden');
+  $('factory_confirm_row').classList.add('hidden');
+  $('factory_confirm_input').value = '';
+  $('saved_reboot').textContent = '';
+  $('saved_factory').textContent = '';
+}
+$('save_advanced').addEventListener('click', async () => {
+  const body = {};
+  const host = $('hostname').value.trim();
+  if (host) body.hostname = host;
+  const inp = $('apikey_input');
+  if (inp && inp.dataset.touched === '1') {
+    body.owm_api_key = inp.value.trim();
+  }
+  const r = await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (r.ok) {
+    flash('saved_advanced');
+    setTimeout(loadAdvanced, 500);
+  } else {
+    $('saved_advanced').textContent = 'save failed';
+  }
+});
+
+// reboot button: two-step confirm
+$('reboot_btn').addEventListener('click', () => {
+  $('reboot_confirm_row').classList.remove('hidden');
+  $('saved_reboot').textContent = '';
+});
+$('reboot_cancel').addEventListener('click', () => {
+  $('reboot_confirm_row').classList.add('hidden');
+});
+$('reboot_confirm').addEventListener('click', async () => {
+  $('reboot_confirm_row').classList.add('hidden');
+  $('saved_reboot').textContent = 'rebooting...';
+  try {
+    await fetch('/api/reboot', {method:'POST'});
+  } catch (e) { /* the connection will drop; that's expected */ }
+});
+
+// factory reset: text-confirm
+$('factory_btn').addEventListener('click', () => {
+  $('factory_confirm_row').classList.remove('hidden');
+  $('factory_confirm_input').value = '';
+  $('factory_confirm_input').focus();
+  $('saved_factory').textContent = '';
+});
+$('factory_cancel').addEventListener('click', () => {
+  $('factory_confirm_row').classList.add('hidden');
+});
+$('factory_confirm').addEventListener('click', async () => {
+  const v = $('factory_confirm_input').value;
+  if (v !== 'CONFIRM') {
+    $('saved_factory').textContent = 'type CONFIRM exactly';
+    return;
+  }
+  $('factory_confirm_row').classList.add('hidden');
+  $('saved_factory').textContent = 'resetting...';
+  try {
+    await fetch('/api/factory_reset', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({confirm: 'CONFIRM'}),
+    });
+  } catch (e) { /* connection drops on reboot */ }
+});
+document.querySelector('nav button[data-tab=advanced]').addEventListener('click', loadAdvanced);
+
 loadDisplay();

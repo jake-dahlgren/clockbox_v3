@@ -25,6 +25,7 @@
   <button data-tab="presets">Presets</button>
   <button data-tab="location">Location</button>
   <button data-tab="wifi">WiFi</button>
+  <button data-tab="advanced">Advanced</button>
   <button data-tab="firmware">Firmware</button>
 </nav>
 <main>
@@ -100,6 +101,59 @@
   <button id="scan_wifi" type="button">Scan</button>
   <span class="saved" id="saved_wifi"></span>
   <div id="scan_results" class="hint"></div>
+</section>
+
+<section id="tab-advanced" class="tab hidden">
+  <h2>Advanced</h2>
+  <p class="hint">Changes here take effect after the next reboot.</p>
+
+  <label>mDNS hostname
+    <span class="hostname-row">
+      <input type="text" id="hostname" maxlength="32" placeholder="clockbox"
+             pattern="[A-Za-z0-9-]+" autocomplete="off">
+      <span class="suffix">.local</span>
+    </span>
+  </label>
+  <p class="hint">Letters, digits and hyphens only. Used for both mDNS
+    (e.g. <code>myclock.local</code>) and DHCP. Reboot required.</p>
+
+  <label>OpenWeatherMap API key
+    <span id="apikey_row"></span>
+  </label>
+  <p class="hint">The currently stored key is never displayed. Leave the
+    field blank when saving to keep the existing key unchanged.</p>
+
+  <button id="save_advanced">Save</button>
+  <span class="saved" id="saved_advanced"></span>
+
+  <hr>
+
+  <h3>Reboot</h3>
+  <p class="hint">Reboots the firmware. Display blanks for a few seconds
+    while the device comes back up.</p>
+  <button id="reboot_btn">Reboot</button>
+  <span id="reboot_confirm_row" class="hidden">
+    <button id="reboot_confirm" class="danger">Confirm Reboot</button>
+    <button id="reboot_cancel" type="button">Cancel</button>
+  </span>
+  <span class="saved" id="saved_reboot"></span>
+
+  <hr>
+
+  <h3>Factory Reset</h3>
+  <p class="hint danger-text"><strong>Warning:</strong> this erases all saved
+    settings including alarms, presets, WiFi networks, hostname, and API
+    key. The device will reboot and behave as if freshly flashed.</p>
+  <button id="factory_btn">Factory Reset</button>
+  <div id="factory_confirm_row" class="hidden">
+    <p class="hint">Type <strong>CONFIRM</strong> (all caps) and submit to
+      proceed:</p>
+    <input type="text" id="factory_confirm_input" maxlength="16"
+           autocomplete="off" placeholder="CONFIRM">
+    <button id="factory_confirm" class="danger">Submit Reset</button>
+    <button id="factory_cancel" type="button">Cancel</button>
+  </div>
+  <span class="saved" id="saved_factory"></span>
 </section>
 
 <section id="tab-firmware" class="tab hidden">

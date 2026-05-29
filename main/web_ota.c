@@ -39,6 +39,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "mbedtls/base64.h"
 #include "mdns.h"
 #include "sdkconfig.h"
 #include "settings.h"
@@ -85,11 +86,40 @@ static const tz_entry_t TZ_TABLE[] = {
 // Static legacy pages (firmware upload).
 // ---------------------------------------------------------------------------
 
+// Minimal firmware-upload page. Uses XHR so we can report upload progress
+// (the chip is silent for ~30s while the multi-MB image streams in, and a
+// plain <form> POST gives the user no feedback at all).
 static const char SERVER_INDEX_HTML[] =
-    "<!doctype html><html><body><h1>Clockbox firmware update</h1>"
-    "<form method='POST' action='/update' enctype='multipart/form-data'>"
-    "<input type='file' name='update'>"
-    "<input type='submit' value='Update'></form></body></html>";
+    "<!doctype html><html><head><meta charset='utf-8'>"
+    "<title>Clockbox firmware update</title>"
+    "<style>"
+    "body{font-family:sans-serif;max-width:480px;margin:2em auto;padding:0 1em}"
+    "progress{width:100%;height:1.4em}"
+    "#status{margin-top:.6em;font-family:monospace;white-space:pre-wrap}"
+    "button{padding:.5em 1em;font-size:1em}"
+    "</style></head><body>"
+    "<h1>Clockbox firmware update</h1>"
+    "<input type='file' id='f' accept='.bin'><br><br>"
+    "<button id='go'>Upload</button>"
+    "<progress id='p' value='0' max='100' style='display:none'></progress>"
+    "<div id='status'></div>"
+    "<script>"
+    "var s=document.getElementById('status'),p=document.getElementById('p');"
+    "document.getElementById('go').onclick=function(){"
+    "var f=document.getElementById('f').files[0];"
+    "if(!f){s.textContent='Pick a .bin file first';return;}"
+    "var fd=new FormData();fd.append('update',f);"
+    "var x=new XMLHttpRequest();x.open('POST','/update');"
+    "p.style.display='block';p.value=0;s.textContent='Uploading '+f.name+' ('+f.size+' bytes)...';"
+    "x.upload.onprogress=function(e){if(e.lengthComputable){"
+    "var pct=Math.round(e.loaded*100/e.total);p.value=pct;"
+    "s.textContent='Uploading: '+pct+'%  ('+e.loaded+' / '+e.total+' bytes)';}};"
+    "x.onload=function(){if(x.status===200){"
+    "s.textContent='Upload OK. Device is rebooting...';p.value=100;"
+    "}else{s.textContent='Upload failed: HTTP '+x.status+'\\n'+x.responseText;}};"
+    "x.onerror=function(){s.textContent='Network error during upload';};"
+    "x.send(fd);};"
+    "</script></body></html>";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -97,19 +127,49 @@ static const char SERVER_INDEX_HTML[] =
 
 static bool basic_auth_ok(httpd_req_t *req)
 {
-    char hdr[128];
+    // Expected header: "Authorization: Basic <base64(user:pass)>".
+    // The previous implementation did strstr(hdr, USERNAME) on the raw
+    // header, which compared against the base64 blob rather than the
+    // decoded credentials -- so correct logins were rejected and the
+    // password was never actually checked. Decode and compare properly.
+    char hdr[256];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK) {
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"clockbox\"");
         httpd_resp_send(req, "auth required", HTTPD_RESP_USE_STRLEN);
         return false;
     }
-    if (strstr(hdr, CONFIG_CLOCKBOX_OTA_USERNAME) == NULL) {
-        httpd_resp_set_status(req, "401 Unauthorized");
-        httpd_resp_send(req, "bad auth", HTTPD_RESP_USE_STRLEN);
-        return false;
+
+    const char *p = hdr;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncasecmp(p, "Basic", 5) != 0) goto bad;
+    p += 5;
+    while (*p == ' ' || *p == '\t') p++;
+
+    unsigned char decoded[128];
+    size_t decoded_len = 0;
+    if (mbedtls_base64_decode(decoded, sizeof(decoded) - 1, &decoded_len,
+                              (const unsigned char *)p, strlen(p)) != 0) {
+        goto bad;
+    }
+    decoded[decoded_len] = '\0';
+
+    char expected[128];
+    int n = snprintf(expected, sizeof(expected), "%s:%s",
+                     CONFIG_CLOCKBOX_OTA_USERNAME,
+                     CONFIG_CLOCKBOX_OTA_PASSWORD);
+    if (n <= 0 || n >= (int)sizeof(expected)) goto bad;
+
+    if (decoded_len != (size_t)n || memcmp(decoded, expected, decoded_len) != 0) {
+        goto bad;
     }
     return true;
+
+bad:
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"clockbox\"");
+    httpd_resp_send(req, "bad auth", HTTPD_RESP_USE_STRLEN);
+    return false;
 }
 
 static int get_query_int(httpd_req_t *req, const char *key, int dflt)
@@ -249,6 +309,10 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "owm_state",        c->owm_state);
     cJSON_AddStringToObject(root, "tz_id",            c->tz_id);
     cJSON_AddStringToObject(root, "posix_tz",         c->posix_tz);
+    cJSON_AddStringToObject(root, "hostname",         c->hostname);
+    // OWM API key is never returned to the client; only report whether
+    // one is set so the UI can prompt accordingly.
+    cJSON_AddBoolToObject(root,   "has_owm_api_key",  c->owm_api_key[0] != '\0');
 
     cJSON *al = cJSON_AddArrayToObject(root, "alarms");
     for (int i = 0; i < CB_NUM_ALARMS; ++i) cJSON_AddItemToArray(al, build_alarm(&c->alarms[i]));
@@ -294,6 +358,40 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     json_get_str(root, "tz_id",     s->tz_id,     sizeof(s->tz_id));
     json_get_str(root, "posix_tz",  s->posix_tz,  sizeof(s->posix_tz));
     if (strcmp(prev_tz, s->posix_tz) != 0) tz_changed = true;
+
+    // hostname: light validation. Accept [A-Za-z0-9-], lowercase it, and
+    // strip leading/trailing hyphens. Empty/missing -> keep current.
+    // Hostname changes only take effect after a reboot (mdns + esp_netif
+    // are configured once at startup).
+    const cJSON *jhost = cJSON_GetObjectItemCaseSensitive(root, "hostname");
+    if (cJSON_IsString(jhost) && jhost->valuestring && jhost->valuestring[0]) {
+        char clean[CB_HOSTNAME_LEN] = {0};
+        size_t n = 0;
+        for (const char *p = jhost->valuestring; *p && n + 1 < sizeof(clean); ++p) {
+            char ch = *p;
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+                clean[n++] = ch;
+            }
+        }
+        // Trim leading/trailing hyphens.
+        size_t start = 0, end = n;
+        while (start < end && clean[start] == '-') start++;
+        while (end > start && clean[end - 1] == '-') end--;
+        if (end > start) {
+            size_t len = end - start;
+            memmove(clean, clean + start, len);
+            clean[len] = '\0';
+            strlcpy(s->hostname, clean, sizeof(s->hostname));
+        }
+    }
+
+    // owm_api_key: null/missing -> preserve. Empty string -> clear.
+    // Non-empty -> replace. (Matches the wifi-password convention.)
+    const cJSON *jkey = cJSON_GetObjectItemCaseSensitive(root, "owm_api_key");
+    if (cJSON_IsString(jkey) && jkey->valuestring) {
+        strlcpy(s->owm_api_key, jkey->valuestring, sizeof(s->owm_api_key));
+    }
 
     // Manual changes deselect any active preset.
     s->active_preset = -1;
@@ -549,6 +647,56 @@ static esp_err_t tz_list_handler(httpd_req_t *req)
 }
 
 // ---------------------------------------------------------------------------
+// /api/reboot, /api/factory_reset  (advanced tab)
+// ---------------------------------------------------------------------------
+
+// Reboot from a short-lived task so the HTTP response actually flushes to
+// the client before the chip resets.
+static void deferred_reboot_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    ESP_LOGW(TAG, "rebooting on user request");
+    esp_restart();
+}
+
+static esp_err_t reboot_handler(httpd_req_t *req)
+{
+    esp_err_t e = send_ok(req);
+    xTaskCreate(deferred_reboot_task, "reboot", 2048, NULL, 5, NULL);
+    return e;
+}
+
+// Factory reset: requires JSON body {"confirm":"CONFIRM"}. Wipes NVS and
+// reboots; the firmware will come back up with Kconfig defaults.
+static void deferred_factory_reset_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    settings_factory_reset();   // does not return
+}
+
+static esp_err_t factory_reset_handler(httpd_req_t *req)
+{
+    char *body = read_body(req, 256, NULL);
+    if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json"); return ESP_FAIL; }
+    const cJSON *conf = cJSON_GetObjectItemCaseSensitive(root, "confirm");
+    bool ok = cJSON_IsString(conf) && conf->valuestring &&
+              strcmp(conf->valuestring, "CONFIRM") == 0;
+    cJSON_Delete(root);
+    if (!ok) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "must POST {\"confirm\":\"CONFIRM\"}");
+        return ESP_FAIL;
+    }
+    esp_err_t e = send_ok(req);
+    xTaskCreate(deferred_factory_reset_task, "freset", 2048, NULL, 5, NULL);
+    return e;
+}
+
+// ---------------------------------------------------------------------------
 // Static asset handlers
 // ---------------------------------------------------------------------------
 
@@ -586,21 +734,62 @@ static esp_err_t server_index_get(httpd_req_t *req)
 }
 
 // ---------------------------------------------------------------------------
-// OTA upload. Streams a multipart body straight into esp_ota_write,
-// holding back the last 96 bytes (the closing boundary) until end-of-stream.
+// OTA upload. Streams the firmware payload straight into esp_ota_write.
+//
+// Supports two upload styles:
+//   - multipart/form-data (browser <input type=file> / FormData): we skip
+//     the leading part-headers (up to the first "\r\n\r\n") and trim the
+//     trailing "\r\n--<boundary>--\r\n" marker. The boundary is parsed
+//     from the Content-Type header so we trim exactly the right number of
+//     bytes -- the previous code reserved a fixed 96-byte tail and never
+//     flushed it, which silently dropped the last ~30-50 bytes of the
+//     image (including the checksum byte) and made every OTA fail with
+//     "Checksum failed ... read 0xff".
+//   - application/octet-stream (curl --data-binary, etc.): raw image,
+//     written verbatim with no header/trailer handling.
 // ---------------------------------------------------------------------------
 
 static esp_err_t update_post(httpd_req_t *req)
 {
     if (!basic_auth_ok(req)) return ESP_OK;
 
+    // Parse Content-Type to figure out the upload framing.
+    char ctype[256] = {0};
+    httpd_req_get_hdr_value_str(req, "Content-Type", ctype, sizeof(ctype));
+
+    bool is_multipart = false;
+    // "marker" is the full delimiter line that appears before the closing
+    // "--" trailer, i.e. "\r\n--<boundary>". We trim from the first
+    // occurrence of this string in the tail.
+    char  marker[80] = {0};
+    size_t marker_len = 0;
+
+    const char *bp = strcasestr(ctype, "boundary=");
+    if (bp) {
+        bp += 9;
+        if (*bp == '"') bp++;
+        // Build "\r\n--<boundary>" into marker[].
+        marker[0] = '\r'; marker[1] = '\n'; marker[2] = '-'; marker[3] = '-';
+        size_t n = 4;
+        while (*bp && *bp != '"' && *bp != ';' && *bp != '\r' && *bp != '\n'
+               && n + 1 < sizeof(marker)) {
+            marker[n++] = *bp++;
+        }
+        marker[n] = '\0';
+        if (n > 4) {
+            marker_len = n;
+            is_multipart = true;
+        }
+    }
+
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "OTA writing to %s @ 0x%08x", part->label,
-             (unsigned)part->address);
+    ESP_LOGI(TAG, "OTA writing to %s @ 0x%08x (%s)", part->label,
+             (unsigned)part->address,
+             is_multipart ? "multipart" : "raw");
 
     esp_ota_handle_t handle = 0;
     if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) {
@@ -608,7 +797,7 @@ static esp_err_t update_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    enum { BUF = 2048, TAIL_RESERVE = 96 };
+    enum { BUF = 2048 };
     char *buf = malloc(BUF);
     if (!buf) {
         esp_ota_abort(handle);
@@ -616,10 +805,23 @@ static esp_err_t update_post(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    int remaining = req->content_len;
-    bool past_headers = false;
-    char tail[TAIL_RESERVE];
+    // We hold back at most `tail_reserve` bytes between recv() calls so we
+    // can safely scan for the closing boundary marker without ever passing
+    // it to esp_ota_write. For raw uploads no reservation is needed.
+    const size_t tail_reserve = is_multipart ? (marker_len + 8) : 0;
+    // tail capacity: must be >= tail_reserve. Use a small fixed cap; the
+    // sanity check below rejects pathologically long boundaries.
+    char tail[128];
+    if (tail_reserve > sizeof(tail)) {
+        free(buf);
+        esp_ota_abort(handle);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "boundary too long");
+        return ESP_FAIL;
+    }
     size_t tail_len = 0;
+
+    int  remaining   = req->content_len;
+    bool past_headers = !is_multipart;  // raw upload has no part headers
 
     while (remaining > 0) {
         int got = httpd_req_recv(req, buf, BUF < remaining ? BUF : remaining);
@@ -635,16 +837,21 @@ static esp_err_t update_post(httpd_req_t *req)
         int   len  = got;
 
         if (!past_headers) {
+            // Find end of multipart part-headers ("\r\n\r\n"). The headers
+            // are short and always land in the first recv, so a simple
+            // per-chunk scan is fine.
             char *p = memmem(buf, got, "\r\n\r\n", 4);
             if (!p) continue;
             int hdr_len = (p + 4) - buf;
             data = p + 4;
-            len = got - hdr_len;
+            len  = got - hdr_len;
             past_headers = true;
         }
 
-        size_t total = tail_len + len;
-        size_t hold  = total > TAIL_RESERVE ? TAIL_RESERVE : total;
+        // Flush whatever exceeds the tail reservation, keeping the last
+        // tail_reserve bytes buffered for end-of-stream trimming.
+        size_t total = tail_len + (size_t)len;
+        size_t hold  = total > tail_reserve ? tail_reserve : total;
         size_t writ  = total - hold;
 
         if (writ > 0) {
@@ -663,17 +870,31 @@ static esp_err_t update_post(httpd_req_t *req)
         }
 
         if (len > 0) {
-            if (tail_len + (size_t)len > TAIL_RESERVE) {
-                size_t drop = tail_len + len - TAIL_RESERVE;
-                memmove(tail, tail + drop, tail_len - drop);
-                tail_len -= drop;
-            }
+            // The remainder fits in the tail by construction (we held
+            // back exactly enough room above).
             memcpy(tail + tail_len, data, len);
             tail_len += len;
         }
     }
 
     free(buf);
+
+    // End-of-stream: for multipart, locate the trailing boundary in the
+    // tail and write everything before it. For raw uploads, write the
+    // whole tail.
+    size_t flush_len = tail_len;
+    if (is_multipart && marker_len > 0 && tail_len >= marker_len) {
+        char *m = memmem(tail, tail_len, marker, marker_len);
+        if (m) {
+            flush_len = (size_t)(m - tail);
+        } else {
+            ESP_LOGW(TAG, "OTA: closing boundary not found in tail (len=%u)",
+                     (unsigned)tail_len);
+        }
+    }
+    if (flush_len > 0) {
+        esp_ota_write(handle, tail, flush_len);
+    }
 
     if (esp_ota_end(handle) != ESP_OK ||
         esp_ota_set_boot_partition(part) != ESP_OK) {
@@ -694,8 +915,9 @@ static esp_err_t update_post(httpd_req_t *req)
 
 esp_err_t web_ota_start(void)
 {
+    const char *hostname = settings_effective_hostname();
     if (mdns_init() == ESP_OK) {
-        mdns_hostname_set(CONFIG_CLOCKBOX_HOSTNAME);
+        mdns_hostname_set(hostname);
         mdns_instance_name_set("clockbox v3");
         mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
     }
@@ -727,6 +949,8 @@ esp_err_t web_ota_start(void)
         { .uri = "/api/wifi/scan",     .method = HTTP_POST, .handler = wifi_scan_handler },
         { .uri = "/api/wifi/forget",   .method = HTTP_POST, .handler = wifi_forget_handler },
         { .uri = "/api/tz_list",       .method = HTTP_GET,  .handler = tz_list_handler },
+        { .uri = "/api/reboot",        .method = HTTP_POST, .handler = reboot_handler },
+        { .uri = "/api/factory_reset", .method = HTTP_POST, .handler = factory_reset_handler },
         { .uri = "/serverIndex",       .method = HTTP_GET,  .handler = server_index_get },
         { .uri = "/update",            .method = HTTP_POST, .handler = update_post },
     };
@@ -735,6 +959,6 @@ esp_err_t web_ota_start(void)
     }
 
     g_state.ota_ready = true;
-    ESP_LOGI(TAG, "web server up at http://%s.local/", CONFIG_CLOCKBOX_HOSTNAME);
+    ESP_LOGI(TAG, "web server up at http://%s.local/", hostname);
     return ESP_OK;
 }

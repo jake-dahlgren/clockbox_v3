@@ -32,6 +32,7 @@ idf_component_register(
         esp_driver_ledc
         esp_timer
         json
+        mbedtls
         ESP32-HUB75-MatrixPanel-DMA
     EMBED_TXTFILES
         "www/index.html"

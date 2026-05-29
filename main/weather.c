@@ -44,7 +44,8 @@ static const char *WIND_DIRS[16] = {
 
 bool weather_update(void)
 {
-    if (strlen(CONFIG_CLOCKBOX_OWM_API_KEY) == 0) {
+    const char *api_key = settings_effective_owm_api_key();
+    if (api_key[0] == '\0') {
         ESP_LOGW(TAG, "no API key configured; skipping fetch");
         return false;
     }
@@ -65,7 +66,7 @@ bool weather_update(void)
     char url[256];
     snprintf(url, sizeof(url),
              "http://api.openweathermap.org/data/2.5/weather?q=%s&APPID=%s&units=imperial",
-             location, CONFIG_CLOCKBOX_OWM_API_KEY);
+             location, api_key);
 
     char *body = malloc(MAX_RESP);
     if (!body) return false;

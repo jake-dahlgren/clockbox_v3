@@ -14,7 +14,7 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    2
+#define CB_SETTINGS_VERSION    3
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
 #define CB_NUM_WIFI            4
@@ -26,6 +26,8 @@
 #define CB_POSIX_TZ_LEN        48
 #define CB_WIFI_SSID_LEN       33   // 32 chars + NUL (802.11 max)
 #define CB_WIFI_PASS_LEN       65   // 64 chars + NUL (WPA2-PSK max)
+#define CB_HOSTNAME_LEN        33   // 32 chars + NUL (DNS label max)
+#define CB_OWM_API_KEY_LEN     48   // OWM keys are 32 hex chars; round up
 
 typedef struct {
     uint8_t enabled;          // 0/1
@@ -77,6 +79,13 @@ typedef struct {
     // CLOCKBOX_WIFI_SSID/PASSWORD Kconfig values.
     cb_wifi_net_t wifi_nets[CB_NUM_WIFI];
 
+    // Added in v3. Seeded from CLOCKBOX_HOSTNAME / CLOCKBOX_OWM_API_KEY
+    // Kconfig values on v2->v3 migration so existing devices keep working
+    // without any user action.
+    char     hostname   [CB_HOSTNAME_LEN];
+    char     owm_api_key[CB_OWM_API_KEY_LEN];
+    uint8_t  _pad2[3];         // align crc32 to 4 bytes
+
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;
 
@@ -105,3 +114,11 @@ void settings_apply_to_state(void);
 
 // Start the background debounce-and-flush task. Idempotent.
 void settings_start_task(void);
+
+// Erase the entire NVS partition and reboot. Does not return.
+void settings_factory_reset(void);
+
+// Effective hostname / OWM API key: returns the persisted value if set,
+// otherwise the compile-time Kconfig default. Always non-NULL.
+const char *settings_effective_hostname(void);
+const char *settings_effective_owm_api_key(void);
