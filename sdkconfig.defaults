@@ -23,6 +23,12 @@ CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 # HTTP server
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 
+# HTTPS: enable the bundled root certificate set so esp-tls can verify
+# upstream HTTPS APIs (OpenWeatherMap, ipapi.co) without us shipping a
+# hardcoded leaf cert.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+
 # mrcodetastic HUB75 library: don't pull in Adafruit-GFX (we'll do our
 # own minimal text rendering). Forces the library to compile with NO_GFX.
 CONFIG_ESP32_HUB75_USE_GFX=n

@@ -13,6 +13,8 @@ idf_component_register(
         "rtc.c"
         "settings.c"
         "alarms.c"
+        "tz_table.c"
+        "geo_ip.c"
     INCLUDE_DIRS
         "."
     PRIV_REQUIRES
@@ -23,6 +25,7 @@ idf_component_register(
         esp_http_client
         esp_http_server
         esp_https_ota
+        esp-tls
         app_update
         esp_partition
         lwip

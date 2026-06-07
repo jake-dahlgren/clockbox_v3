@@ -62,26 +62,11 @@ extern const char setup_html_start[] asm("_binary_setup_html_start");
 extern const char setup_html_end[]   asm("_binary_setup_html_end");
 
 // ---------------------------------------------------------------------------
-// US time-zone table for the location tab. Compact, hand-curated; covers
-// the common cases. Extending this only requires touching the table.
+// US time-zone table for the location tab.
+// Definition lives in tz_table.c so the IP-geolocation auto-TZ code can
+// share the same id/posix/iana mapping.
 // ---------------------------------------------------------------------------
-typedef struct {
-    const char *id;
-    const char *label;
-    const char *posix;
-} tz_entry_t;
-
-static const tz_entry_t TZ_TABLE[] = {
-    { "US/Eastern",      "Eastern (New York)",      "EST5EDT,M3.2.0,M11.1.0" },
-    { "US/Central",      "Central (Chicago)",       "CST6CDT,M3.2.0,M11.1.0" },
-    { "US/Mountain",     "Mountain (Denver)",       "MST7MDT,M3.2.0,M11.1.0" },
-    { "US/Arizona",      "Arizona (no DST)",        "MST7" },
-    { "US/Pacific",      "Pacific (Los Angeles)",   "PST8PDT,M3.2.0,M11.1.0" },
-    { "US/Alaska",       "Alaska (Anchorage)",      "AKST9AKDT,M3.2.0,M11.1.0" },
-    { "US/Hawaii",       "Hawaii (no DST)",         "HST10" },
-    { "US/Indiana-East", "Indiana East",            "EST5EDT,M3.2.0,M11.1.0" },
-};
-#define TZ_TABLE_LEN (sizeof(TZ_TABLE) / sizeof(TZ_TABLE[0]))
+#include "tz_table.h"
 
 // ---------------------------------------------------------------------------
 // Static legacy pages (firmware upload).
@@ -308,6 +293,11 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "active_preset",    c->active_preset);
     cJSON_AddStringToObject(root, "owm_city",         c->owm_city);
     cJSON_AddStringToObject(root, "owm_state",        c->owm_state);
+    cJSON_AddStringToObject(root, "owm_country",      c->owm_country);
+    cJSON_AddNumberToObject(root, "owm_lat",          c->owm_lat);
+    cJSON_AddNumberToObject(root, "owm_lon",          c->owm_lon);
+    cJSON_AddNumberToObject(root, "auto_tz",          c->auto_tz);
+    cJSON_AddNumberToObject(root, "auto_location",    c->auto_location);
     cJSON_AddStringToObject(root, "tz_id",            c->tz_id);
     cJSON_AddStringToObject(root, "posix_tz",         c->posix_tz);
     cJSON_AddStringToObject(root, "hostname",         c->hostname);
@@ -368,11 +358,25 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     }
     char prev_tz[CB_POSIX_TZ_LEN];
     strlcpy(prev_tz, s->posix_tz, sizeof(prev_tz));
-    json_get_str(root, "owm_city",  s->owm_city,  sizeof(s->owm_city));
-    json_get_str(root, "owm_state", s->owm_state, sizeof(s->owm_state));
-    json_get_str(root, "tz_id",     s->tz_id,     sizeof(s->tz_id));
-    json_get_str(root, "posix_tz",  s->posix_tz,  sizeof(s->posix_tz));
+    json_get_str(root, "owm_city",    s->owm_city,    sizeof(s->owm_city));
+    json_get_str(root, "owm_state",   s->owm_state,   sizeof(s->owm_state));
+    json_get_str(root, "owm_country", s->owm_country, sizeof(s->owm_country));
+    json_get_str(root, "tz_id",       s->tz_id,       sizeof(s->tz_id));
+    json_get_str(root, "posix_tz",    s->posix_tz,    sizeof(s->posix_tz));
     if (strcmp(prev_tz, s->posix_tz) != 0) tz_changed = true;
+
+    if (json_get_int(root, "auto_tz", &iv)) {
+        s->auto_tz = iv ? 1 : 0;
+    }
+    if (json_get_int(root, "auto_location", &iv)) {
+        s->auto_location = iv ? 1 : 0;
+    }
+    // Lat/lon are normally written by the geo-IP task, but accept them
+    // here so a future UI / power user can pin a manual location.
+    const cJSON *jlat = cJSON_GetObjectItemCaseSensitive(root, "owm_lat");
+    const cJSON *jlon = cJSON_GetObjectItemCaseSensitive(root, "owm_lon");
+    if (cJSON_IsNumber(jlat)) s->owm_lat = jlat->valuedouble;
+    if (cJSON_IsNumber(jlon)) s->owm_lon = jlon->valuedouble;
 
     // hostname: light validation. Accept [A-Za-z0-9-], lowercase it, and
     // strip leading/trailing hyphens. Empty/missing -> keep current.
@@ -666,11 +670,13 @@ static esp_err_t tz_list_handler(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(root, "zones");
-    for (size_t i = 0; i < TZ_TABLE_LEN; ++i) {
+    const cb_tz_entry_t *t = cb_tz_table();
+    size_t n = cb_tz_table_len();
+    for (size_t i = 0; i < n; ++i) {
         cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "id",    TZ_TABLE[i].id);
-        cJSON_AddStringToObject(o, "label", TZ_TABLE[i].label);
-        cJSON_AddStringToObject(o, "posix", TZ_TABLE[i].posix);
+        cJSON_AddStringToObject(o, "id",    t[i].id);
+        cJSON_AddStringToObject(o, "label", t[i].label);
+        cJSON_AddStringToObject(o, "posix", t[i].posix);
         cJSON_AddItemToArray(arr, o);
     }
     return send_json(req, root);

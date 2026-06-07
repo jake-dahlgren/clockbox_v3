@@ -59,6 +59,11 @@ async function loadDisplay() {
   populateTz(s);
   $('owm_city').value = s.owm_city;
   $('owm_state').value = s.owm_state;
+  $('owm_country').value = s.owm_country || 'US';
+  $('auto_tz').checked = !!s.auto_tz;
+  $('auto_location').checked = !!s.auto_location;
+  applyAutoLocationUi();
+  applyAutoTzUi();
   loadAlarms(s.alarms);
   loadPresets(s.presets);
 }
@@ -144,6 +149,16 @@ $('save_presets').addEventListener('click', async () => {
 });
 
 // ----- location / tz -----
+function applyAutoTzUi() {
+  const auto = $('auto_tz').checked;
+  $('tz_id').disabled = auto;
+}
+function applyAutoLocationUi() {
+  const auto = $('auto_location').checked;
+  $('owm_city').disabled = auto;
+  $('owm_state').disabled = auto;
+  $('owm_country').disabled = auto;
+}
 async function populateTz(s) {
   const tzs = await (await fetch('/api/tz_list')).json();
   const sel = $('tz_id'); sel.innerHTML = '';
@@ -154,18 +169,42 @@ async function populateTz(s) {
     if (z.id === s.tz_id) opt.selected = true;
     sel.appendChild(opt);
   });
+  // If the device picked an IANA zone that isn't in our hand-curated
+  // table, the dropdown won't have a matching option; surface the
+  // current value as a non-selectable hint so the user still sees what
+  // is in effect.
+  if (s.tz_id && !Array.from(sel.options).some(o => o.value === s.tz_id)) {
+    const opt = document.createElement('option');
+    opt.value = s.tz_id;
+    opt.textContent = s.tz_id + ' (auto)';
+    opt.selected = true;
+    sel.appendChild(opt);
+  }
 }
+$('auto_tz').addEventListener('change', applyAutoTzUi);
+$('auto_location').addEventListener('change', applyAutoLocationUi);
 $('save_location').addEventListener('click', async () => {
   const sel = $('tz_id');
   const opt = sel.options[sel.selectedIndex];
   const body = {
-    owm_city: $('owm_city').value,
-    owm_state: $('owm_state').value,
-    tz_id: opt ? opt.value : '',
-    posix_tz: opt ? opt.dataset.posix : '',
+    auto_tz:       $('auto_tz').checked ? 1 : 0,
+    auto_location: $('auto_location').checked ? 1 : 0,
+    owm_city:      $('owm_city').value,
+    owm_state:     $('owm_state').value,
+    owm_country:   $('owm_country').value.trim().toUpperCase(),
   };
+  // Only send TZ if the user can edit it; otherwise the auto-TZ task
+  // owns it and overwriting from the (disabled) dropdown could undo a
+  // fresh lookup.
+  if (!$('auto_tz').checked && opt) {
+    body.tz_id    = opt.value;
+    body.posix_tz = opt.dataset.posix;
+  }
   await fetch('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   flash('saved_location');
+  // Re-poll so the user sees freshly auto-detected values after a save
+  // that enables auto-mode.
+  setTimeout(loadDisplay, 1500);
 });
 
 // ----- wifi -----

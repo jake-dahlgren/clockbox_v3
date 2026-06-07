@@ -14,7 +14,7 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    4
+#define CB_SETTINGS_VERSION    5
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
 #define CB_NUM_WIFI            4
@@ -22,6 +22,7 @@
 #define CB_PRESET_NAME_LEN     16
 #define CB_OWM_CITY_LEN        48
 #define CB_OWM_STATE_LEN       8
+#define CB_OWM_COUNTRY_LEN     4    // ISO 3166-1 alpha-2 + NUL (with pad)
 #define CB_TZ_ID_LEN           32
 #define CB_POSIX_TZ_LEN        48
 #define CB_WIFI_SSID_LEN       33   // 32 chars + NUL (802.11 max)
@@ -119,6 +120,24 @@ typedef struct {
     // Added in v4. Bitmask of cb_wx_bit_t fields included in the scrolling
     // weather text. Seeded from CB_WX_DEFAULT_FIELDS on v3->v4 migration.
     uint32_t weather_fields;
+
+    // Added in v5. Auto-configuration via IP geolocation (ipapi.co).
+    //   auto_tz=1 (default): the periodic geo-IP lookup picks a POSIX TZ
+    //     and overwrites posix_tz/tz_id. UI disables the TZ dropdown.
+    //   auto_location=1: the periodic lookup overwrites
+    //     owm_city/owm_state/owm_country and owm_lat/owm_lon, and the
+    //     weather fetch uses lat/lon. Default off.
+    //   owm_country: ISO 3166-1 alpha-2 used in the q=City,ST,XX OWM URL
+    //     when not querying by lat/lon. Seeded to "US" for backward
+    //     compatibility with the v4 behavior.
+    //   owm_lat / owm_lon: decimal degrees of the auto-detected location;
+    //     zero means "not yet detected".
+    uint8_t  auto_tz;
+    uint8_t  auto_location;
+    char     owm_country[CB_OWM_COUNTRY_LEN];   // 4 bytes; total 6 -> +2 pad
+    uint8_t  _pad3[2];
+    double   owm_lat;
+    double   owm_lon;
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;

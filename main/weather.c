@@ -9,6 +9,7 @@
 
 #include "app_state.h"
 #include "cJSON.h"
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -243,18 +244,36 @@ bool weather_update(void)
     }
 
     const clockbox_settings_t *cfg_st = settings_get();
-    char location[CB_OWM_CITY_LEN + CB_OWM_STATE_LEN + 8];
-    if (cfg_st->owm_state[0]) {
-        snprintf(location, sizeof(location), "%s,%s,US",
-                 cfg_st->owm_city, cfg_st->owm_state);
-    } else {
-        snprintf(location, sizeof(location), "%s", cfg_st->owm_city);
-    }
-
+    // URL choice:
+    //   - If auto-location is enabled AND we have a valid lat/lon pair
+    //     (set by the periodic IP-geo task), query OWM by coordinates.
+    //   - Otherwise fall back to the legacy "q=City,ST,Country" path,
+    //     using the persisted country code (defaults to US).
+    bool use_latlon = (cfg_st->auto_location != 0)
+                   && (cfg_st->owm_lat != 0.0 || cfg_st->owm_lon != 0.0);
     char url[256];
-    snprintf(url, sizeof(url),
-             "http://api.openweathermap.org/data/2.5/weather?q=%s&APPID=%s&units=imperial",
-             location, api_key);
+    if (use_latlon) {
+        snprintf(url, sizeof(url),
+                 "https://api.openweathermap.org/data/2.5/weather"
+                 "?lat=%.6f&lon=%.6f&APPID=%s&units=imperial",
+                 cfg_st->owm_lat, cfg_st->owm_lon, api_key);
+    } else {
+        char location[CB_OWM_CITY_LEN + CB_OWM_STATE_LEN + CB_OWM_COUNTRY_LEN + 4];
+        const char *country = cfg_st->owm_country[0] ? cfg_st->owm_country : "US";
+        if (cfg_st->owm_state[0]) {
+            snprintf(location, sizeof(location), "%s,%s,%s",
+                     cfg_st->owm_city, cfg_st->owm_state, country);
+        } else if (cfg_st->owm_city[0]) {
+            snprintf(location, sizeof(location), "%s,%s",
+                     cfg_st->owm_city, country);
+        } else {
+            snprintf(location, sizeof(location), "%s", cfg_st->owm_city);
+        }
+        snprintf(url, sizeof(url),
+                 "https://api.openweathermap.org/data/2.5/weather"
+                 "?q=%s&APPID=%s&units=imperial",
+                 location, api_key);
+    }
 
     char *body = malloc(MAX_RESP);
     if (!body) return false;
@@ -266,6 +285,7 @@ bool weather_update(void)
         .event_handler = on_http_event,
         .user_data = &resp,
         .timeout_ms = 10000,
+        .crt_bundle_attach = esp_crt_bundle_attach,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     esp_err_t err = esp_http_client_perform(cli);

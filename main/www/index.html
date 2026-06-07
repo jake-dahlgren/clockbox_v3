@@ -79,8 +79,19 @@
 
 <section id="tab-location" class="tab hidden">
   <h2>Location &amp; Time Zone</h2>
+  <label><input type="checkbox" id="auto_location"> Set weather location automatically</label>
+  <p class="hint">When enabled, the device periodically (~1&times;/day) looks up
+    its public-IP location via <code>ipapi.co</code> and uses those coordinates
+    for OpenWeatherMap calls. The city / state / country fields below are
+    overwritten with the detected values.</p>
   <label>City <input type="text" id="owm_city" maxlength="47"></label>
   <label>State <input type="text" id="owm_state" maxlength="7" placeholder="WI"></label>
+  <label>Country <input type="text" id="owm_country" maxlength="3" placeholder="US"></label>
+  <hr>
+  <label><input type="checkbox" id="auto_tz" checked> Set time zone automatically</label>
+  <p class="hint">When enabled, the device's POSIX TZ is set from the IANA
+    zone returned by the IP-geolocation lookup. The dropdown below stays
+    visible so you can see the current zone, but is read-only.</p>
   <label>Time zone <select id="tz_id"></select></label>
   <button id="save_location">Save</button>
   <span class="saved" id="saved_location"></span>

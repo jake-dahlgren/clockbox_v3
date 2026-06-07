@@ -29,6 +29,8 @@ to ESP-IDF 5.5.
 | Settings persisted in NVS with 5s debounce (limits flash wear) | done |
 | Piezo boot beep + alarm chirp (LEDC PWM) | done |
 | Web OTA (HTTP Basic auth, multipart upload, `esp_ota_*`) | done |
+| HTTPS weather fetch (`esp_crt_bundle`) | done |
+| Auto time-zone + (optional) auto-location via IP geolocation | done |
 | mDNS (`<hostname>.local`) | done |
 | External I2C RTC fallback (DS3231 / PCF8523) | done |
 
@@ -82,7 +84,10 @@ main/
   wifi_sta.[ch]         Multi-network manager + SoftAP provisioning fallback
   time_sync.[ch]        SNTP + POSIX TZ (live-reapply for runtime TZ change)
   rtc.[ch]              External I2C RTC backup (DS3231 / PCF8523)
-  weather.[ch]          OpenWeatherMap HTTP + cJSON (reads city/state from settings)
+  weather.[ch]          OpenWeatherMap HTTPS + cJSON (reads city/state/country
+                        or lat/lon from settings)
+  geo_ip.[ch]           One-shot HTTPS client for ipapi.co (auto-TZ + auto-location)
+  tz_table.[ch]         Shared id/label/POSIX/IANA TZ table (web UI + auto-TZ)
   buttons.[ch]          debounced edge-triggered handlers, alarm dismiss
   piezo.[ch]            LEDC tone
   display.[ch]          render loop (pinned to core 1); mode switch + alarm overlay
@@ -153,8 +158,10 @@ after `idf.py erase-flash`).
 - `CLOCKBOX_OWM_LOCATION` (e.g. `Milwaukee,WI,US`) &mdash; **default**;
   city and state are editable at runtime (US country assumed)
 - `CLOCKBOX_POSIX_TZ` (default `CST6CDT,M3.2.0,M11.1.0` for US Central) &mdash;
-  **default**; the web UI picks from a US zone table at runtime and re-applies
-  immediately without reboot. DST transitions are handled by libc.
+  **first-boot default**; the web UI picks from a US zone table at runtime and re-applies
+  immediately without reboot. DST transitions are handled by libc. Auto-TZ is
+  on by default and overwrites this value when the device's public-IP zone
+  resolves to an entry in the table.
 - `CLOCKBOX_OTA_USERNAME` / `CLOCKBOX_OTA_PASSWORD` &mdash; compile-time only
 
 Display mode, brightness, dynamic color, status-LED visibility, alarms,
@@ -287,6 +294,27 @@ Display, Alarms, Presets, Location, Weather, WiFi, Advanced and
 Firmware. All JSON endpoints are open on the LAN; only the firmware-
 upload endpoints require HTTP Basic auth.
 
+### Auto time zone / auto location
+
+The *Location* tab exposes two checkboxes that drive a background task
+which hits `https://ipapi.co/json/` once per day (and once on boot):
+
+- **Set time zone automatically** *(default: on)* &mdash; the IANA zone
+  returned by the lookup is matched against [main/tz_table.c](main/tz_table.c) (US
+  zones plus a handful of common world zones) and the resulting POSIX TZ
+  is applied live. The dropdown stays visible (read-only) so the
+  currently-active zone is always visible. If the IANA name is not in the
+  table, the existing TZ is left alone.
+- **Set weather location automatically** *(default: off)* &mdash; the
+  detected `city`, `region_code`, `country_code`, `latitude`, and
+  `longitude` are written into settings, the city/state/country inputs
+  are disabled, and the OWM call switches to the `?lat=&lon=` URL form
+  for accuracy.
+
+Both flags can be toggled independently; the task no-ops while both are
+off. ipapi.co is HTTPS-only and uses the same `esp_crt_bundle` as the
+OpenWeatherMap fetch.
+
 | Path | Method | Purpose |
 | ---- | ------ | ------- |
 | `/`                | GET  | Single-page UI |
@@ -381,10 +409,11 @@ When enabled, the leftmost column of the display shows five status pixels:
 
 ## Next steps
 
-1. **HTTPS weather call** using `esp_crt_bundle` once everything else is
-   stable.
-2. **Automatic TZ lookup** (e.g. from `ip-api.com`) so a brand-new board
-   picks up the correct POSIX TZ without menuconfig.
+1. Broaden the `tz_table` IANA mapping (currently covers the US plus a
+   handful of common world zones) so auto-TZ resolves more locations.
+2. Use the auto-detected timezone offset to render alarm times in
+   location-local time when location auto-detect is off but TZ
+   auto-detect is on (today the two flags are independent).
 
 ## License
 

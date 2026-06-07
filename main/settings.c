@@ -82,6 +82,17 @@ static void seed_defaults(clockbox_settings_t *c)
     // pre-configurable behavior (temp, description, feels-like, wind).
     c->weather_fields = CB_WX_DEFAULT_FIELDS;
 
+    // v5: auto-config defaults. TZ auto-detect is on by default so a
+    // freshly-flashed device picks the right zone without menuconfig;
+    // location auto-detect is OFF by default until the user opts in
+    // (it overwrites city/state). Country defaults to US to preserve
+    // the v4 behavior of the OWM URL.
+    c->auto_tz       = 1;
+    c->auto_location = 0;
+    strlcpy(c->owm_country, "US", sizeof(c->owm_country));
+    c->owm_lat = 0.0;
+    c->owm_lon = 0.0;
+
     // Seed WiFi slot 0 from compile-time Kconfig so the device can join the
     // user's network on first flash without needing the on-device setup
     // page. Empty SSID -> no seed (device will boot straight to AP-mode
@@ -123,18 +134,54 @@ void settings_load(void)
 
     // Fast path: blob is current version and passes CRC -> use as-is.
     clockbox_settings_t *tmp = (clockbox_settings_t *)buf;
-    bool ok_v3 = (err == ESP_OK)
+    bool ok_cur = (err == ESP_OK)
               && (sz == sizeof(*tmp))
               && (tmp->magic == CB_SETTINGS_MAGIC)
               && (tmp->version == CB_SETTINGS_VERSION)
               && (tmp->size == sizeof(*tmp))
               && (tmp->crc32 == compute_crc(tmp));
-    if (ok_v3) {
+    if (ok_cur) {
         memcpy(&s_cfg, tmp, sizeof(s_cfg));
         memcpy(&s_last_written, tmp, sizeof(s_last_written));
         s_last_written_valid = true;
         ESP_LOGI(TAG, "settings loaded (v%u)", s_cfg.version);
         return;
+    }
+
+    // v4 migration: blob ends at weather_fields+crc32 (i.e. exactly the
+    // tail size_t difference between v4 and v5). Validate the v4 CRC,
+    // copy the v4 prefix (everything up to and including weather_fields)
+    // verbatim, and seed the new v5 fields.
+    {
+        const size_t v4_size =
+            offsetof(clockbox_settings_t, auto_tz) + sizeof(s_cfg.crc32);
+        if (err == ESP_OK && sz == v4_size) {
+            uint16_t stored_ver, stored_sz;
+            uint32_t stored_magic, stored_crc;
+            memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
+            memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
+            memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
+            memcpy(&stored_crc,   buf + (v4_size - sizeof(uint32_t)),           sizeof(stored_crc));
+            uint32_t calc_crc = esp_crc32_le(0, buf, v4_size - sizeof(uint32_t));
+            if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 4 &&
+                stored_sz == v4_size && stored_crc == calc_crc) {
+                memset(&s_cfg, 0, sizeof(s_cfg));
+                // Copy up to (but not including) auto_tz; this includes
+                // the v4 trailing weather_fields field.
+                memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, auto_tz));
+                s_cfg.auto_tz       = 1;
+                s_cfg.auto_location = 0;
+                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
+                s_cfg.owm_lat = 0.0;
+                s_cfg.owm_lon = 0.0;
+                s_cfg.magic   = CB_SETTINGS_MAGIC;
+                s_cfg.version = CB_SETTINGS_VERSION;
+                s_cfg.size    = sizeof(s_cfg);
+                s_dirty_at_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "migrated settings v4 -> v5");
+                return;
+            }
+        }
     }
 
     // v3 migration: blob is exactly one trailing uint32_t (weather_fields)
@@ -159,11 +206,17 @@ void settings_load(void)
                 // _pad2 stays zeroed exactly as on disk.
                 memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, weather_fields));
                 s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
+                // v5 tail.
+                s_cfg.auto_tz       = 1;
+                s_cfg.auto_location = 0;
+                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
+                s_cfg.owm_lat = 0.0;
+                s_cfg.owm_lon = 0.0;
                 s_cfg.magic   = CB_SETTINGS_MAGIC;
                 s_cfg.version = CB_SETTINGS_VERSION;
                 s_cfg.size    = sizeof(s_cfg);
                 s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v3 -> v4 (alarms/presets/wifi/api-key preserved)");
+                ESP_LOGI(TAG, "migrated settings v3 -> v5 (alarms/presets/wifi/api-key preserved)");
                 return;
             }
         }
@@ -196,11 +249,16 @@ void settings_load(void)
                 strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
                         sizeof(s_cfg.owm_api_key));
                 s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
+                s_cfg.auto_tz       = 1;
+                s_cfg.auto_location = 0;
+                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
+                s_cfg.owm_lat = 0.0;
+                s_cfg.owm_lon = 0.0;
                 s_cfg.magic   = CB_SETTINGS_MAGIC;
                 s_cfg.version = CB_SETTINGS_VERSION;
                 s_cfg.size    = sizeof(s_cfg);
                 s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v2 -> v4 (alarms/presets/wifi preserved)");
+                ESP_LOGI(TAG, "migrated settings v2 -> v5 (alarms/presets/wifi preserved)");
                 return;
             }
         }
@@ -243,12 +301,17 @@ void settings_load(void)
             strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
                     sizeof(s_cfg.owm_api_key));
             s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
+            s_cfg.auto_tz       = 1;
+            s_cfg.auto_location = 0;
+            strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
+            s_cfg.owm_lat = 0.0;
+            s_cfg.owm_lon = 0.0;
             s_cfg.magic   = CB_SETTINGS_MAGIC;
             s_cfg.version = CB_SETTINGS_VERSION;
             s_cfg.size    = sizeof(s_cfg);
             // Force flush -> blob becomes v4 on disk on next debounce tick.
             s_dirty_at_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "migrated settings v1 -> v4 (alarms/presets preserved)");
+            ESP_LOGI(TAG, "migrated settings v1 -> v5 (alarms/presets preserved)");
             return;
         }
     }
