@@ -24,6 +24,9 @@
   <button data-tab="alarms">Alarms</button>
   <button data-tab="presets">Presets</button>
   <button data-tab="location">Location</button>
+  <button data-tab="weather">Weather</button>
+  <button data-tab="wifi">WiFi</button>
+  <button data-tab="advanced">Advanced</button>
   <button data-tab="firmware">Firmware</button>
 </nav>
 <main>
@@ -76,11 +79,103 @@
 
 <section id="tab-location" class="tab hidden">
   <h2>Location &amp; Time Zone</h2>
+  <label><input type="checkbox" id="auto_location"> Set weather location automatically</label>
+  <p class="hint">When enabled, the device periodically (~1&times;/day) looks up
+    its public-IP location via <code>ipapi.co</code> and uses those coordinates
+    for OpenWeatherMap calls. The city / state / country fields below are
+    overwritten with the detected values.</p>
   <label>City <input type="text" id="owm_city" maxlength="47"></label>
   <label>State <input type="text" id="owm_state" maxlength="7" placeholder="WI"></label>
+  <label>Country <input type="text" id="owm_country" maxlength="3" placeholder="US"></label>
+  <hr>
+  <label><input type="checkbox" id="auto_tz" checked> Set time zone automatically</label>
+  <p class="hint">When enabled, the device's POSIX TZ is set from the IANA
+    zone returned by the IP-geolocation lookup. The dropdown below stays
+    visible so you can see the current zone, but is read-only.</p>
   <label>Time zone <select id="tz_id"></select></label>
   <button id="save_location">Save</button>
   <span class="saved" id="saved_location"></span>
+</section>
+
+<section id="tab-weather" class="tab hidden">
+  <h2>Weather Scroll</h2>
+  <p class="hint">Select which fields appear in the scrolling weather text.
+    Fields are shown in a fixed order. Fields whose data the API omits
+    (e.g. <em>Rain</em> on a dry day) are silently skipped even if checked.</p>
+  <div id="weather_fields_list" class="wx-grid"></div>
+  <button id="save_weather">Save</button>
+  <span class="saved" id="saved_weather"></span>
+</section>
+
+<section id="tab-wifi" class="tab hidden">
+  <h2>WiFi Networks</h2>
+  <p class="hint">Up to 4 saved networks, tried in slot order. Passwords are
+    never shown; click <em>Change Password</em> to enter a new one. Leave
+    the password input blank to keep the existing password unchanged.</p>
+  <p id="wifi_status" class="hint"></p>
+  <table id="wifi_tbl">
+    <thead>
+      <tr><th>#</th><th>SSID</th><th>Password</th><th>Enabled</th><th></th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <button id="save_wifi">Save</button>
+  <button id="scan_wifi" type="button">Scan</button>
+  <span class="saved" id="saved_wifi"></span>
+  <div id="scan_results" class="hint"></div>
+</section>
+
+<section id="tab-advanced" class="tab hidden">
+  <h2>Advanced</h2>
+  <p class="hint">Changes here take effect after the next reboot.</p>
+
+  <label>mDNS hostname
+    <span class="hostname-row">
+      <input type="text" id="hostname" maxlength="32" placeholder="clockbox"
+             pattern="[A-Za-z0-9-]+" autocomplete="off">
+      <span class="suffix">.local</span>
+    </span>
+  </label>
+  <p class="hint">Letters, digits and hyphens only. Used for both mDNS
+    (e.g. <code>myclock.local</code>) and DHCP. Reboot required.</p>
+
+  <label>OpenWeatherMap API key
+    <span id="apikey_row"></span>
+  </label>
+  <p class="hint">The currently stored key is never displayed. Leave the
+    field blank when saving to keep the existing key unchanged.</p>
+
+  <button id="save_advanced">Save</button>
+  <span class="saved" id="saved_advanced"></span>
+
+  <hr>
+
+  <h3>Reboot</h3>
+  <p class="hint">Reboots the firmware. Display blanks for a few seconds
+    while the device comes back up.</p>
+  <button id="reboot_btn">Reboot</button>
+  <span id="reboot_confirm_row" class="hidden">
+    <button id="reboot_confirm" class="danger">Confirm Reboot</button>
+    <button id="reboot_cancel" type="button">Cancel</button>
+  </span>
+  <span class="saved" id="saved_reboot"></span>
+
+  <hr>
+
+  <h3>Factory Reset</h3>
+  <p class="hint danger-text"><strong>Warning:</strong> this erases all saved
+    settings including alarms, presets, WiFi networks, hostname, and API
+    key. The device will reboot and behave as if freshly flashed. There is no going back...</p>
+  <button id="factory_btn">Factory Reset</button>
+  <div id="factory_confirm_row" class="hidden">
+    <p class="hint">Type <strong>CONFIRM</strong> (all caps) and submit to
+      proceed:</p>
+    <input type="text" id="factory_confirm_input" maxlength="16"
+           autocomplete="off" placeholder="CONFIRM">
+    <button id="factory_confirm" class="danger">Submit Reset</button>
+    <button id="factory_cancel" type="button">Cancel</button>
+  </div>
+  <span class="saved" id="saved_factory"></span>
 </section>
 
 <section id="tab-firmware" class="tab hidden">

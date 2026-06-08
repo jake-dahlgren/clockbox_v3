@@ -14,15 +14,51 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    1
+#define CB_SETTINGS_VERSION    5
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
+#define CB_NUM_WIFI            4
 #define CB_ALARM_MSG_LEN       65   // 64 chars + NUL
 #define CB_PRESET_NAME_LEN     16
 #define CB_OWM_CITY_LEN        48
 #define CB_OWM_STATE_LEN       8
+#define CB_OWM_COUNTRY_LEN     4    // ISO 3166-1 alpha-2 + NUL (with pad)
 #define CB_TZ_ID_LEN           32
 #define CB_POSIX_TZ_LEN        48
+#define CB_WIFI_SSID_LEN       33   // 32 chars + NUL (802.11 max)
+#define CB_WIFI_PASS_LEN       65   // 64 chars + NUL (WPA2-PSK max)
+#define CB_HOSTNAME_LEN        33   // 32 chars + NUL (DNS label max)
+#define CB_OWM_API_KEY_LEN     48   // OWM keys are 32 hex chars; round up
+
+// Bit positions for the configurable weather scroll fields. Values are
+// PERSISTED in the settings blob (weather_fields bitmask) and must remain
+// stable across firmware versions. Append new entries; never renumber or
+// reuse a removed bit.
+typedef enum {
+    CB_WX_BIT_TEMP        = 0,
+    CB_WX_BIT_DESCRIPTION = 1,
+    CB_WX_BIT_FEELS_LIKE  = 2,
+    CB_WX_BIT_TEMP_MIN    = 3,
+    CB_WX_BIT_TEMP_MAX    = 4,
+    CB_WX_BIT_HUMIDITY    = 5,
+    CB_WX_BIT_PRESSURE    = 6,
+    CB_WX_BIT_VISIBILITY  = 7,
+    CB_WX_BIT_WIND        = 8,
+    CB_WX_BIT_WIND_GUST   = 9,
+    CB_WX_BIT_CLOUDS      = 10,
+    CB_WX_BIT_RAIN_1H     = 11,
+    CB_WX_BIT_SNOW_1H     = 12,
+    CB_WX_BIT_SUNRISE     = 13,
+    CB_WX_BIT_SUNSET      = 14,
+    CB_WX_BIT_CITY_NAME   = 15,
+} cb_wx_bit_t;
+
+// Default scroll content matches the pre-configurable behavior
+// (temperature, description, feels-like, wind).
+#define CB_WX_DEFAULT_FIELDS  ( (1u << CB_WX_BIT_TEMP)        \
+                              | (1u << CB_WX_BIT_DESCRIPTION) \
+                              | (1u << CB_WX_BIT_FEELS_LIKE)  \
+                              | (1u << CB_WX_BIT_WIND))
 
 typedef struct {
     uint8_t enabled;          // 0/1
@@ -41,6 +77,13 @@ typedef struct {
     uint8_t  brightness;      // 1..5; 0 == "don't touch"
     uint8_t  _pad[3];
 } cb_preset_t;
+
+typedef struct {
+    char    ssid    [CB_WIFI_SSID_LEN];
+    char    password[CB_WIFI_PASS_LEN];
+    uint8_t in_use;           // 0/1 - slot is configured and should be tried
+    uint8_t _pad[3];
+} cb_wifi_net_t;
 
 typedef struct {
     uint32_t magic;
@@ -62,6 +105,39 @@ typedef struct {
 
     cb_alarm_t  alarms [CB_NUM_ALARMS];
     cb_preset_t presets[CB_NUM_PRESETS];
+
+    // Added in v2. On v1->v2 migration, slot 0 is seeded from the
+    // CLOCKBOX_WIFI_SSID/PASSWORD Kconfig values.
+    cb_wifi_net_t wifi_nets[CB_NUM_WIFI];
+
+    // Added in v3. Seeded from CLOCKBOX_HOSTNAME / CLOCKBOX_OWM_API_KEY
+    // Kconfig values on v2->v3 migration so existing devices keep working
+    // without any user action.
+    char     hostname   [CB_HOSTNAME_LEN];
+    char     owm_api_key[CB_OWM_API_KEY_LEN];
+    uint8_t  _pad2[3];         // align weather_fields/crc32 to 4 bytes
+
+    // Added in v4. Bitmask of cb_wx_bit_t fields included in the scrolling
+    // weather text. Seeded from CB_WX_DEFAULT_FIELDS on v3->v4 migration.
+    uint32_t weather_fields;
+
+    // Added in v5. Auto-configuration via IP geolocation (ipapi.co).
+    //   auto_tz=1 (default): the periodic geo-IP lookup picks a POSIX TZ
+    //     and overwrites posix_tz/tz_id. UI disables the TZ dropdown.
+    //   auto_location=1: the periodic lookup overwrites
+    //     owm_city/owm_state/owm_country and owm_lat/owm_lon, and the
+    //     weather fetch uses lat/lon. Default off.
+    //   owm_country: ISO 3166-1 alpha-2 used in the q=City,ST,XX OWM URL
+    //     when not querying by lat/lon. Seeded to "US" for backward
+    //     compatibility with the v4 behavior.
+    //   owm_lat / owm_lon: decimal degrees of the auto-detected location;
+    //     zero means "not yet detected".
+    uint8_t  auto_tz;
+    uint8_t  auto_location;
+    char     owm_country[CB_OWM_COUNTRY_LEN];   // 4 bytes; total 6 -> +2 pad
+    uint8_t  _pad3[2];
+    double   owm_lat;
+    double   owm_lon;
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;
@@ -91,3 +167,11 @@ void settings_apply_to_state(void);
 
 // Start the background debounce-and-flush task. Idempotent.
 void settings_start_task(void);
+
+// Erase the entire NVS partition and reboot. Does not return.
+void settings_factory_reset(void);
+
+// Effective hostname / OWM API key: returns the persisted value if set,
+// otherwise the compile-time Kconfig default. Always non-NULL.
+const char *settings_effective_hostname(void);
+const char *settings_effective_owm_api_key(void);

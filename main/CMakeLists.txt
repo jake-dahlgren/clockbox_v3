@@ -13,6 +13,8 @@ idf_component_register(
         "rtc.c"
         "settings.c"
         "alarms.c"
+        "tz_table.c"
+        "geo_ip.c"
     INCLUDE_DIRS
         "."
     PRIV_REQUIRES
@@ -23,6 +25,7 @@ idf_component_register(
         esp_http_client
         esp_http_server
         esp_https_ota
+        esp-tls
         app_update
         esp_partition
         lwip
@@ -32,9 +35,11 @@ idf_component_register(
         esp_driver_ledc
         esp_timer
         json
+        mbedtls
         ESP32-HUB75-MatrixPanel-DMA
     EMBED_TXTFILES
         "www/index.html"
         "www/app.css"
         "www/app.js"
+        "www/setup.html"
 )

@@ -26,14 +26,18 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "geo_ip.h"
 #include "nvs_flash.h"
 #include "piezo.h"
 #include "rtc.h"
 #include "settings.h"
 #include "time_sync.h"
+#include "tz_table.h"
 #include "weather.h"
 #include "web_ota.h"
 #include "wifi_sta.h"
+
+#include <string.h>
 
 static const char *TAG = "main";
 
@@ -43,6 +47,93 @@ clockbox_state_t g_state;
 static void on_sntp_sync(void)
 {
     ext_rtc_write_from_system();
+}
+
+// Apply the result of a successful geo-IP lookup according to the
+// user's auto_tz / auto_location flags. Returns true if anything in the
+// settings blob actually changed.
+static bool apply_geo_to_settings(const cb_geo_result_t *g,
+                                  bool *out_tz_changed,
+                                  bool *out_loc_changed)
+{
+    *out_tz_changed  = false;
+    *out_loc_changed = false;
+
+    clockbox_settings_t *s = settings_get_mut();
+    bool dirty = false;
+
+    if (s->auto_tz && g->iana[0]) {
+        const cb_tz_entry_t *e = cb_tz_find_by_iana(g->iana);
+        if (!e) {
+            ESP_LOGW("geo", "IANA zone '%s' not in TZ table; leaving TZ alone",
+                     g->iana);
+        } else if (strcmp(s->posix_tz, e->posix) != 0 ||
+                   strcmp(s->tz_id,    e->id)    != 0) {
+            strlcpy(s->posix_tz, e->posix, sizeof(s->posix_tz));
+            strlcpy(s->tz_id,    e->id,    sizeof(s->tz_id));
+            *out_tz_changed = true;
+            dirty = true;
+        }
+    }
+
+    if (s->auto_location) {
+        bool any = false;
+        if (g->city[0] && strcmp(s->owm_city, g->city) != 0) {
+            strlcpy(s->owm_city, g->city, sizeof(s->owm_city));
+            any = true;
+        }
+        // region/state may be empty for some countries; only overwrite
+        // when ipapi returned a value.
+        if (g->region[0] && strcmp(s->owm_state, g->region) != 0) {
+            strlcpy(s->owm_state, g->region, sizeof(s->owm_state));
+            any = true;
+        }
+        if (g->country[0] && strcmp(s->owm_country, g->country) != 0) {
+            strlcpy(s->owm_country, g->country, sizeof(s->owm_country));
+            any = true;
+        }
+        if (g->lat != 0.0 && g->lat != s->owm_lat) {
+            s->owm_lat = g->lat;
+            any = true;
+        }
+        if (g->lon != 0.0 && g->lon != s->owm_lon) {
+            s->owm_lon = g->lon;
+            any = true;
+        }
+        if (any) {
+            *out_loc_changed = true;
+            dirty = true;
+        }
+    }
+
+    if (dirty) settings_mark_dirty();
+    return dirty;
+}
+
+static void geo_task(void *arg)
+{
+    (void)arg;
+    // Re-poll every 24 hours; ipapi.co free tier is 1000/day so this is
+    // trivially safe.
+    const TickType_t POLL = pdMS_TO_TICKS(60 * 60 * 1000);
+    // Wait for WiFi to be up before the first attempt.
+    for (int i = 0; i < 120 && !g_state.wifi_connected; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    for (;;) {
+        const clockbox_settings_t *s = settings_get();
+        if (g_state.wifi_connected && (s->auto_tz || s->auto_location)) {
+            cb_geo_result_t g;
+            if (cb_geo_lookup(&g)) {
+                bool tz_changed, loc_changed;
+                if (apply_geo_to_settings(&g, &tz_changed, &loc_changed)) {
+                    if (tz_changed)  time_sync_reapply_tz();
+                    if (loc_changed) weather_update();
+                }
+            }
+        }
+        vTaskDelay(POLL);
+    }
 }
 
 // One-shot task that polls periodic work items (weather refresh, etc.)
@@ -104,7 +195,7 @@ void app_main(void)
     buttons_init();
     bool wifi_debug = buttons_boot_button_pressed();
     if (wifi_debug) {
-        ESP_LOGW(TAG, "BUTTON_FOUR held at boot - entering wifi-debug wait");
+        ESP_LOGW(TAG, "BUTTON_FOUR held at boot - forcing AP provisioning mode");
     }
     buttons_start_task();
 
@@ -119,18 +210,26 @@ void app_main(void)
     ext_rtc_init();
     time_sync_set_callback(on_sntp_sync);
 
-    // Best-effort wifi bring-up. In debug mode we block until connected,
-    // otherwise we time-bound the initial attempt so the clock face still
-    // comes up offline (RTC fallback - TODO).
-    uint32_t wifi_timeout_ms = wifi_debug ? portMAX_DELAY : 15000;
-    wifi_sta_start(wifi_timeout_ms);
+    // WiFi manager: walks saved network slots, falls back to a SoftAP
+    // provisioning page when none can be joined. Non-blocking; we wait
+    // briefly here so SNTP/weather kick off promptly when STA succeeds.
+    wifi_mgr_start(wifi_debug);
+    wifi_mgr_wait_connected(wifi_debug ? 0 : 15000);
 
-    if (g_state.wifi_connected) {
-        time_sync_start();
-        web_ota_start();
-    } else {
-        ESP_LOGW(TAG, "no wifi - running offline; web OTA disabled%s",
-                 g_state.rtc_present ? " (clock served from RTC)" : "");
+    // Always start the web server: in STA mode it serves the full SPA at
+    // <hostname>.local; in AP-provision mode it serves the lightweight
+    // setup page at http://192.168.4.1/.
+    web_ota_start();
+
+    // SNTP polling is configured unconditionally; it idles harmlessly
+    // when the network is down and will sync as soon as STA comes up
+    // (including after a transition out of AP-provisioning mode).
+    time_sync_start();
+
+    if (!g_state.wifi_connected) {
+        ESP_LOGW(TAG, "no wifi yet - SNTP deferred%s%s",
+                 g_state.rtc_present ? " (clock served from RTC)" : "",
+                 g_state.wifi_ap_mode ? " (AP provisioning active)" : "");
     }
 
     // Boot beep mirrors the v2 behavior (longer in debug mode).
@@ -141,6 +240,7 @@ void app_main(void)
     }
 
     xTaskCreate(periodic_task, "periodic", 4096, NULL, 4, NULL);
+    xTaskCreate(geo_task,      "geo",      4096, NULL, 3, NULL);
     alarms_init();
     alarms_start_task();
 

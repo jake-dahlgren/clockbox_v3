@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clockbox setup</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 1.5rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; }
+  label { display: block; margin: .75rem 0 .25rem; font-weight: 600; }
+  input, select, button { font-size: 1rem; padding: .4rem; width: 100%; box-sizing: border-box; }
+  button { margin-top: 1rem; cursor: pointer; }
+  .row { margin-bottom: 1rem; }
+  .msg { margin-top: 1rem; padding: .5rem; border-radius: 4px; }
+  .ok { background: #d4edda; }
+  .err { background: #f8d7da; }
+  .scan { margin-top: .5rem; max-height: 8rem; overflow-y: auto; font-size: .9rem; }
+  .scan div { padding: .25rem; cursor: pointer; border-bottom: 1px solid #eee; }
+  .scan div:hover { background: #f0f0f0; }
+  .hint { color: #666; font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>Clockbox WiFi Setup</h1>
+<p class="hint">Pick a slot, enter your WiFi network's SSID and password,
+  and press Save. The clockbox will try to join immediately.</p>
+
+<div class="row">
+  <label for="slot">Slot</label>
+  <select id="slot"></select>
+</div>
+<div class="row">
+  <label for="ssid">SSID</label>
+  <input type="text" id="ssid" maxlength="32" autocomplete="off">
+  <button type="button" id="scan_btn">Scan for networks</button>
+  <div id="scan" class="scan"></div>
+</div>
+<div class="row">
+  <label for="pw">Password <span class="hint">(blank = open network)</span></label>
+  <input type="password" id="pw" maxlength="64" autocomplete="new-password">
+</div>
+<button type="button" id="save_btn">Save &amp; Connect</button>
+<div id="msg"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function load() {
+  const w = await (await fetch('/api/wifi')).json();
+  const sel = $('slot'); sel.innerHTML = '';
+  (w.networks || []).forEach((n, i) => {
+    const opt = document.createElement('option');
+    opt.value = n.slot;
+    const label = n.ssid ? (n.ssid + (n.in_use ? '' : ' (disabled)')) : '(empty)';
+    opt.textContent = (i+1) + ' - ' + label;
+    sel.appendChild(opt);
+  });
+  // Pick first empty slot by default, else slot 0.
+  let pick = (w.networks || []).findIndex(n => !n.ssid);
+  if (pick < 0) pick = 0;
+  sel.value = pick;
+}
+$('scan_btn').addEventListener('click', async () => {
+  const out = $('scan');
+  out.textContent = 'Scanning...';
+  try {
+    const r = await fetch('/api/wifi/scan', {method:'POST'});
+    const j = await r.json();
+    out.innerHTML = '';
+    (j.results || []).forEach(n => {
+      const d = document.createElement('div');
+      d.textContent = n.ssid + ' (' + n.rssi + ' dBm)' + (n.auth ? '' : ' [open]');
+      d.addEventListener('click', () => { $('ssid').value = n.ssid; });
+      out.appendChild(d);
+    });
+    if (!out.children.length) out.textContent = 'No networks found.';
+  } catch (e) { out.textContent = 'Scan failed.'; }
+});
+$('save_btn').addEventListener('click', async () => {
+  const msg = $('msg'); msg.className = ''; msg.textContent = '';
+  const ssid = $('ssid').value.trim();
+  if (!ssid) { msg.className = 'msg err'; msg.textContent = 'SSID is required.'; return; }
+  const body = { networks: [{
+    slot: +$('slot').value,
+    ssid: ssid,
+    password: $('pw').value,
+    in_use: true,
+  }] };
+  try {
+    const r = await fetch('/api/wifi', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error('save failed');
+    msg.className = 'msg ok';
+    msg.textContent = 'Saved. Attempting to join "' + ssid + '"... if successful, the clockbox will leave this setup network in a few seconds.';
+  } catch (e) {
+    msg.className = 'msg err';
+    msg.textContent = 'Save failed: ' + e.message;
+  }
+});
+load();
+</script>
+</body>
+</html>

@@ -59,6 +59,11 @@ async function loadDisplay() {
   populateTz(s);
   $('owm_city').value = s.owm_city;
   $('owm_state').value = s.owm_state;
+  $('owm_country').value = s.owm_country || 'US';
+  $('auto_tz').checked = !!s.auto_tz;
+  $('auto_location').checked = !!s.auto_location;
+  applyAutoLocationUi();
+  applyAutoTzUi();
   loadAlarms(s.alarms);
   loadPresets(s.presets);
 }
@@ -144,6 +149,16 @@ $('save_presets').addEventListener('click', async () => {
 });
 
 // ----- location / tz -----
+function applyAutoTzUi() {
+  const auto = $('auto_tz').checked;
+  $('tz_id').disabled = auto;
+}
+function applyAutoLocationUi() {
+  const auto = $('auto_location').checked;
+  $('owm_city').disabled = auto;
+  $('owm_state').disabled = auto;
+  $('owm_country').disabled = auto;
+}
 async function populateTz(s) {
   const tzs = await (await fetch('/api/tz_list')).json();
   const sel = $('tz_id'); sel.innerHTML = '';
@@ -154,18 +169,256 @@ async function populateTz(s) {
     if (z.id === s.tz_id) opt.selected = true;
     sel.appendChild(opt);
   });
+  // If the device picked an IANA zone that isn't in our hand-curated
+  // table, the dropdown won't have a matching option; surface the
+  // current value as a non-selectable hint so the user still sees what
+  // is in effect.
+  if (s.tz_id && !Array.from(sel.options).some(o => o.value === s.tz_id)) {
+    const opt = document.createElement('option');
+    opt.value = s.tz_id;
+    opt.textContent = s.tz_id + ' (auto)';
+    opt.selected = true;
+    sel.appendChild(opt);
+  }
 }
+$('auto_tz').addEventListener('change', applyAutoTzUi);
+$('auto_location').addEventListener('change', applyAutoLocationUi);
 $('save_location').addEventListener('click', async () => {
   const sel = $('tz_id');
   const opt = sel.options[sel.selectedIndex];
   const body = {
-    owm_city: $('owm_city').value,
-    owm_state: $('owm_state').value,
-    tz_id: opt ? opt.value : '',
-    posix_tz: opt ? opt.dataset.posix : '',
+    auto_tz:       $('auto_tz').checked ? 1 : 0,
+    auto_location: $('auto_location').checked ? 1 : 0,
+    owm_city:      $('owm_city').value,
+    owm_state:     $('owm_state').value,
+    owm_country:   $('owm_country').value.trim().toUpperCase(),
   };
+  // Only send TZ if the user can edit it; otherwise the auto-TZ task
+  // owns it and overwriting from the (disabled) dropdown could undo a
+  // fresh lookup.
+  if (!$('auto_tz').checked && opt) {
+    body.tz_id    = opt.value;
+    body.posix_tz = opt.dataset.posix;
+  }
   await fetch('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   flash('saved_location');
+  // Re-poll so the user sees freshly auto-detected values after a save
+  // that enables auto-mode.
+  setTimeout(loadDisplay, 1500);
 });
+
+// ----- wifi -----
+async function loadWifi() {
+  const w = await (await fetch('/api/wifi')).json();
+  const st = $('wifi_status');
+  st.textContent = w.ap_mode
+    ? 'AP provisioning mode active (no STA connection).'
+    : (w.active_ssid ? ('Connected to: ' + w.active_ssid) : 'Not connected.');
+  const tb = document.querySelector('#wifi_tbl tbody'); tb.innerHTML = '';
+  (w.networks || []).forEach((n, i) => {
+    const tr = document.createElement('tr');
+    tr.dataset.slot = n.slot;
+    tr.dataset.hasPassword = n.has_password ? '1' : '0';
+    const ssidCell = `<td><input type="text" class="wifi-ssid" maxlength="32" value="${(n.ssid||'').replace(/"/g,'&quot;')}"></td>`;
+    let pwCell;
+    if (n.ssid && n.has_password) {
+      pwCell = `<td>
+        <button type="button" class="wifi-change-pw">Change Password</button>
+        <input type="password" class="wifi-pw hidden" maxlength="64" autocomplete="new-password">
+      </td>`;
+    } else {
+      // Blank slot OR existing entry with no PW set: show the field directly.
+      pwCell = `<td><input type="password" class="wifi-pw" maxlength="64" placeholder="(open network)" autocomplete="new-password"></td>`;
+    }
+    tr.innerHTML = `<td>${i+1}</td>${ssidCell}${pwCell}
+      <td><input type="checkbox" class="wifi-enabled" ${n.in_use?'checked':''}></td>
+      <td><button type="button" class="wifi-forget" ${(!n.ssid)?'disabled':''}>Forget</button></td>`;
+    tb.appendChild(tr);
+  });
+  document.querySelectorAll('.wifi-change-pw').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tr = btn.closest('tr');
+      btn.classList.add('hidden');
+      const inp = tr.querySelector('.wifi-pw');
+      inp.classList.remove('hidden');
+      inp.dataset.touched = '1';
+      inp.focus();
+    });
+  });
+  document.querySelectorAll('.wifi-forget').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const tr = btn.closest('tr');
+      if (!confirm('Forget network "' + tr.querySelector('.wifi-ssid').value + '"?')) return;
+      await fetch('/api/wifi/forget?n=' + tr.dataset.slot, {method:'POST'});
+      loadWifi();
+    });
+  });
+}
+$('save_wifi').addEventListener('click', async () => {
+  const rows = document.querySelectorAll('#wifi_tbl tbody tr');
+  const networks = Array.from(rows).map(tr => {
+    const slot = +tr.dataset.slot;
+    const ssid = tr.querySelector('.wifi-ssid').value.trim();
+    const enabled = tr.querySelector('.wifi-enabled').checked;
+    const pwInput = tr.querySelector('.wifi-pw');
+    const hadPw = tr.dataset.hasPassword === '1';
+    const entry = { slot, ssid, in_use: !!(enabled && ssid) };
+    // Password rules:
+    //  - blank/new slot (hadPw=false): always send what's in the box
+    //    (empty string = open network; non-empty = set PW).
+    //  - existing slot with PW: only send password if the user clicked
+    //    Change Password (input.dataset.touched). Otherwise preserve.
+    const visible = !pwInput.classList.contains('hidden');
+    if (!hadPw || (hadPw && visible && pwInput.dataset.touched)) {
+      entry.password = pwInput.value;
+    }
+    return entry;
+  }).filter(e => e.ssid || (tr => false)); // keep all rows; server handles empties
+  // Only persist rows with a non-empty SSID, or rows that the user
+  // explicitly turned in_use off on (which is implicit since we always
+  // send all 4 rows and the server erases empty+disabled slots).
+  await fetch('/api/wifi', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({networks})});
+  flash('saved_wifi');
+  // Reload so password fields collapse back into "Change Password" form.
+  setTimeout(loadWifi, 500);
+});
+$('scan_wifi').addEventListener('click', async () => {
+  const out = $('scan_results');
+  out.textContent = 'Scanning...';
+  try {
+    const r = await fetch('/api/wifi/scan', {method:'POST'});
+    const j = await r.json();
+    if (!j.results || !j.results.length) { out.textContent = 'No networks found.'; return; }
+    out.innerHTML = '<strong>Visible networks:</strong><br>' +
+      j.results.map(n => `${n.ssid} (${n.rssi} dBm${n.auth ? '' : ', open'})`).join('<br>');
+  } catch (e) { out.textContent = 'Scan failed.'; }
+});
+document.querySelector('nav button[data-tab=wifi]').addEventListener('click', loadWifi);
+
+// ----- advanced tab -----
+function renderApiKey(hasKey) {
+  const row = $('apikey_row');
+  if (hasKey) {
+    row.innerHTML = '<button type="button" id="apikey_change">Change API Key</button>' +
+      '<input type="text" id="apikey_input" class="hidden" maxlength="47" autocomplete="off">';
+    $('apikey_change').addEventListener('click', () => {
+      $('apikey_change').classList.add('hidden');
+      const inp = $('apikey_input');
+      inp.classList.remove('hidden');
+      inp.dataset.touched = '1';
+      inp.focus();
+    });
+  } else {
+    row.innerHTML = '<input type="text" id="apikey_input" maxlength="47" ' +
+      'autocomplete="off" placeholder="(not set)">';
+    $('apikey_input').dataset.touched = '1';
+  }
+}
+async function loadAdvanced() {
+  const s = await (await fetch('/api/settings')).json();
+  $('hostname').value = s.hostname || '';
+  renderApiKey(!!s.has_owm_api_key);
+  // reset transient confirm UI any time we (re)enter the tab
+  $('reboot_confirm_row').classList.add('hidden');
+  $('factory_confirm_row').classList.add('hidden');
+  $('factory_confirm_input').value = '';
+  $('saved_reboot').textContent = '';
+  $('saved_factory').textContent = '';
+}
+$('save_advanced').addEventListener('click', async () => {
+  const body = {};
+  const host = $('hostname').value.trim();
+  if (host) body.hostname = host;
+  const inp = $('apikey_input');
+  if (inp && inp.dataset.touched === '1') {
+    body.owm_api_key = inp.value.trim();
+  }
+  const r = await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (r.ok) {
+    flash('saved_advanced');
+    setTimeout(loadAdvanced, 500);
+  } else {
+    $('saved_advanced').textContent = 'save failed';
+  }
+});
+
+// reboot button: two-step confirm
+$('reboot_btn').addEventListener('click', () => {
+  $('reboot_confirm_row').classList.remove('hidden');
+  $('saved_reboot').textContent = '';
+});
+$('reboot_cancel').addEventListener('click', () => {
+  $('reboot_confirm_row').classList.add('hidden');
+});
+$('reboot_confirm').addEventListener('click', async () => {
+  $('reboot_confirm_row').classList.add('hidden');
+  $('saved_reboot').textContent = 'rebooting...';
+  try {
+    await fetch('/api/reboot', {method:'POST'});
+  } catch (e) { /* the connection will drop; that's expected */ }
+});
+
+// factory reset: text-confirm
+$('factory_btn').addEventListener('click', () => {
+  $('factory_confirm_row').classList.remove('hidden');
+  $('factory_confirm_input').value = '';
+  $('factory_confirm_input').focus();
+  $('saved_factory').textContent = '';
+});
+$('factory_cancel').addEventListener('click', () => {
+  $('factory_confirm_row').classList.add('hidden');
+});
+$('factory_confirm').addEventListener('click', async () => {
+  const v = $('factory_confirm_input').value;
+  if (v !== 'CONFIRM') {
+    $('saved_factory').textContent = 'type CONFIRM exactly';
+    return;
+  }
+  $('factory_confirm_row').classList.add('hidden');
+  $('saved_factory').textContent = 'resetting...';
+  try {
+    await fetch('/api/factory_reset', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({confirm: 'CONFIRM'}),
+    });
+  } catch (e) { /* connection drops on reboot */ }
+});
+document.querySelector('nav button[data-tab=advanced]').addEventListener('click', loadAdvanced);
+
+// ----- weather tab -----
+async function loadWeather() {
+  const s = await (await fetch('/api/settings')).json();
+  // weather_fields is a uint32 on the wire; JS bitwise is signed-32 so
+  // coerce through >>> 0 when reconstructing.
+  const mask = (s.weather_fields || 0) >>> 0;
+  const cat = s.weather_field_catalog || [];
+  const root = $('weather_fields_list');
+  root.innerHTML = '';
+  cat.forEach(f => {
+    const checked = ((mask >>> f.bit) & 1) ? 'checked' : '';
+    const label = document.createElement('label');
+    label.className = 'wx-field';
+    label.innerHTML = `<input type="checkbox" data-bit="${f.bit}" ${checked}> ${f.label}`;
+    root.appendChild(label);
+  });
+}
+$('save_weather').addEventListener('click', async () => {
+  let mask = 0 >>> 0;
+  document.querySelectorAll('#weather_fields_list input[type=checkbox]').forEach(cb => {
+    if (cb.checked) mask = (mask | (1 << +cb.dataset.bit)) >>> 0;
+  });
+  await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({weather_fields: mask}),
+  });
+  flash('saved_weather');
+});
+document.querySelector('nav button[data-tab=weather]').addEventListener('click', loadWeather);
 
 loadDisplay();
