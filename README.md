@@ -347,9 +347,10 @@ required a rebuild or a physical re-flash:
 - **OpenWeatherMap API key** &mdash; the currently stored key is never
   returned by the API (only a `has_owm_api_key` boolean), so the UI
   shows *Change API Key* over the existing value rather than
-  pre-populating an input. Leaving the field blank when saving keeps
-  the existing key unchanged; submitting an explicit empty string
-  clears it.
+  pre-populating an input. Saving a non-empty replacement immediately
+  attempts a weather refresh and reports whether it succeeded. Leaving
+  the field blank when saving keeps the existing key unchanged;
+  submitting an explicit empty string through the JSON API clears it.
 - **Reboot** &mdash; two-step confirm, then POST to `/api/reboot`. The
   display blanks for a few seconds while the device comes back up.
 - **Factory Reset** &mdash; type-`CONFIRM` confirm, then POST to

@@ -330,8 +330,9 @@ $('save_advanced').addEventListener('click', async () => {
   const host = $('hostname').value.trim();
   if (host) body.hostname = host;
   const inp = $('apikey_input');
-  if (inp && inp.dataset.touched === '1') {
-    body.owm_api_key = inp.value.trim();
+  const key = inp ? inp.value.trim() : '';
+  if (inp && inp.dataset.touched === '1' && key) {
+    body.owm_api_key = key;
   }
   const r = await fetch('/api/settings', {
     method: 'POST',
@@ -339,7 +340,18 @@ $('save_advanced').addEventListener('click', async () => {
     body: JSON.stringify(body),
   });
   if (r.ok) {
-    flash('saved_advanced');
+    const result = await r.json();
+    if (body.owm_api_key && result.weather_refresh_attempted) {
+      $('saved_advanced').textContent = result.weather_refresh_ok
+        ? 'saved; weather updated'
+        : 'key saved; weather refresh failed';
+      setTimeout(() => $('saved_advanced').textContent = '', 3500);
+    } else if (body.owm_api_key) {
+      $('saved_advanced').textContent = 'key saved; weather refresh pending';
+      setTimeout(() => $('saved_advanced').textContent = '', 3500);
+    } else {
+      flash('saved_advanced');
+    }
     setTimeout(loadAdvanced, 500);
   } else {
     $('saved_advanced').textContent = 'save failed';
