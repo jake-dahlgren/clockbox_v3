@@ -5,6 +5,7 @@ CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 compile_commands.json
+build_log.txt
 
 # ESP-IDF local configuration and generated dependencies
 /sdkconfig
@@ -38,7 +39,6 @@ __pycache__/
 
 # Editor, OS, and temporary files
 .vscode/*
-!.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
