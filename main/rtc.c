@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //
-// External I2C RTC backup: DS3231 (0x68) or PCF8523 (0x51).
+// External I2C RTC backup: DS3231 (0x68) or PCF85263A (0x51).
 //
 // The chips store time in BCD; the layouts differ slightly:
 //   DS3231 registers 0x00..0x06 : sec, min, hr, dow, day, mon, year
 //                                 (year is 2-digit, MSB of month is century)
-//   PCF8523 registers 0x03..0x09: sec, min, hr, day, dow, mon, year
-//                                 (sec MSB is OSC-stop flag, year is 2-digit)
+//   PCF85263A registers 0x00..0x07: hundredths, sec, min, hr, day, dow,
+//                                  mon, year
 //
 // We keep wall time as UTC inside the RTC. localtime() handles the
 // TZ/DST conversion, so we never have to rewrite the chip at a DST
@@ -19,14 +19,21 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/time.h>
 
 static const char *TAG = "rtc";
 
-#define RTC_ADDR_DS3231   0x68
-#define RTC_ADDR_PCF8523  0x51
+#define RTC_ADDR_DS3231    0x68
+#define RTC_ADDR_PCF85263A 0x51
+
+#define PCF85263A_REG_TIME        0x00
+#define PCF85263A_REG_OSCILLATOR  0x25
+#define PCF85263A_REG_BATTERY     0x26
+#define PCF85263A_REG_FUNCTION    0x28
+#define PCF85263A_REG_STOP        0x2e
 
 #define I2C_BUS_PORT      0
 #define I2C_BUS_HZ        100000
@@ -35,7 +42,7 @@ static const char *TAG = "rtc";
 typedef enum {
     RTC_KIND_NONE = 0,
     RTC_KIND_DS3231,
-    RTC_KIND_PCF8523,
+    RTC_KIND_PCF85263A,
 } rtc_kind_t;
 
 static i2c_master_bus_handle_t s_bus;
@@ -130,47 +137,103 @@ static bool ds3231_write(const struct tm *t)
     return rtc_write_regs(0x00, r, sizeof(r)) == ESP_OK;
 }
 
-static bool pcf8523_read(struct tm *out)
+static bool pcf85263a_read(struct tm *out)
 {
-    uint8_t r[7];
-    if (rtc_read_regs(0x03, r, sizeof(r)) != ESP_OK) return false;
-    // bit7 of sec is OS (oscillator-stopped) flag - if set, time is invalid
-    if (r[0] & 0x80) {
-        ESP_LOGW(TAG, "PCF8523 reports oscillator stopped - time invalid");
+    uint8_t r[8];
+    if (rtc_read_regs(PCF85263A_REG_TIME, r, sizeof(r)) != ESP_OK) return false;
+    // Reading the complete block in one transfer gives a coherent snapshot.
+    // Bit 7 of Seconds is the sticky oscillator-stop flag.
+    if (r[1] & 0x80) {
+        ESP_LOGW(TAG, "PCF85263A reports oscillator stopped - time invalid");
         return false;
     }
-    out->tm_sec  = bcd2bin(r[0] & 0x7f);
-    out->tm_min  = bcd2bin(r[1] & 0x7f);
-    out->tm_hour = bcd2bin(r[2] & 0x3f);
-    out->tm_mday = bcd2bin(r[3] & 0x3f);
-    out->tm_wday = r[4] & 0x07;
-    out->tm_mon  = bcd2bin(r[5] & 0x1f) - 1;
-    out->tm_year = bcd2bin(r[6]) + 100;   // assume 20xx
+    out->tm_sec  = bcd2bin(r[1] & 0x7f);
+    out->tm_min  = bcd2bin(r[2] & 0x7f);  // bit 7 is the event monitor
+    out->tm_hour = bcd2bin(r[3] & 0x3f);
+    out->tm_mday = bcd2bin(r[4] & 0x3f);
+    out->tm_wday = r[5] & 0x07;
+    out->tm_mon  = bcd2bin(r[6] & 0x1f) - 1;
+    out->tm_year = bcd2bin(r[7]) + 100;   // assume 20xx
     out->tm_isdst = 0;
-    return true;
+
+    return out->tm_sec <= 59 && out->tm_min <= 59 &&
+           out->tm_hour <= 23 && out->tm_mday >= 1 &&
+           out->tm_mday <= 31 && out->tm_wday <= 6 &&
+           out->tm_mon >= 0 && out->tm_mon <= 11;
 }
 
-static bool pcf8523_write(const struct tm *t)
+static bool pcf85263a_write(const struct tm *t)
 {
-    uint8_t r[7];
-    r[0] = bin2bcd(t->tm_sec) & 0x7f;     // clears OS flag
-    r[1] = bin2bcd(t->tm_min);
-    r[2] = bin2bcd(t->tm_hour);
-    r[3] = bin2bcd(t->tm_mday);
-    r[4] = t->tm_wday & 0x07;
-    r[5] = bin2bcd(t->tm_mon + 1);
-    int yr2 = t->tm_year - 100;           // 20xx -> 0..99
+    int yr2 = t->tm_year - 100;  // 20xx -> 0..99
     if (yr2 < 0 || yr2 > 99) return false;
-    r[6] = bin2bcd((uint8_t)yr2);
-    return rtc_write_regs(0x03, r, sizeof(r)) == ESP_OK;
+
+    // The PCF85263A address pointer wraps from 0x2f to 0x00. Starting at
+    // Stop_enable lets one transfer stop the clock, clear its prescaler,
+    // and write the complete time block as required by the data sheet.
+    const uint8_t set_time[] = {
+        0x01,                         // 0x2e: STOP = 1
+        0xa4,                         // 0x2f: clear prescaler command
+        0x00,                         // 0x00: hundredths
+        bin2bcd(t->tm_sec) & 0x7f,    // 0x01: seconds, clear OS
+        bin2bcd(t->tm_min),           // 0x02: minutes
+        bin2bcd(t->tm_hour),          // 0x03: hours, 24-hour mode
+        bin2bcd(t->tm_mday),          // 0x04: day
+        t->tm_wday & 0x07,            // 0x05: weekday
+        bin2bcd(t->tm_mon + 1),       // 0x06: month
+        bin2bcd((uint8_t)yr2),        // 0x07: year
+    };
+    if (rtc_write_regs(PCF85263A_REG_STOP, set_time, sizeof(set_time)) != ESP_OK) {
+        return false;
+    }
+
+    uint8_t run = 0x00;
+    if (rtc_write_regs(PCF85263A_REG_STOP, &run, 1) != ESP_OK) {
+        return false;
+    }
+
+    struct tm verify;
+    return pcf85263a_read(&verify) &&
+           verify.tm_sec == t->tm_sec &&
+           verify.tm_min == t->tm_min &&
+           verify.tm_hour == t->tm_hour &&
+           verify.tm_mday == t->tm_mday &&
+           verify.tm_mon == t->tm_mon &&
+           verify.tm_year == t->tm_year;
 }
 
-static bool pcf8523_one_time_init(void)
+static bool pcf85263a_one_time_init(void)
 {
-    // Switch to battery-switchover mode (standard, no low-detection):
-    // Control_3 (reg 0x02) bits PM2..PM0 = 000.
-    uint8_t ctrl3 = 0x00;
-    if (rtc_write_regs(0x02, &ctrl3, 1) != ESP_OK) return false;
+    uint8_t oscillator;
+    if (rtc_read_regs(PCF85263A_REG_OSCILLATOR, &oscillator, 1) != ESP_OK) {
+        return false;
+    }
+    oscillator &= ~(1u << 5);  // 12_24 = 0: 24-hour mode
+    if (rtc_write_regs(PCF85263A_REG_OSCILLATOR, &oscillator, 1) != ESP_OK) {
+        return false;
+    }
+
+    uint8_t function;
+    if (rtc_read_regs(PCF85263A_REG_FUNCTION, &function, 1) != ESP_OK) {
+        return false;
+    }
+    // Select RTC mode, disable hundredths, and make STOP software-controlled.
+    function &= ~((1u << 7) | (1u << 4) | (1u << 3));
+    if (rtc_write_regs(PCF85263A_REG_FUNCTION, &function, 1) != ESP_OK) {
+        return false;
+    }
+
+    uint8_t battery;
+    if (rtc_read_regs(PCF85263A_REG_BATTERY, &battery, 1) != ESP_OK) {
+        return false;
+    }
+    battery &= ~(1u << 4);  // BSOFF = 0: enable automatic battery switchover
+    if (rtc_write_regs(PCF85263A_REG_BATTERY, &battery, 1) != ESP_OK) {
+        return false;
+    }
+
+    // Recover if an interrupted previous write left the counter stopped.
+    uint8_t run = 0x00;
+    if (rtc_write_regs(PCF85263A_REG_STOP, &run, 1) != ESP_OK) return false;
     return true;
 }
 
@@ -201,10 +264,16 @@ bool ext_rtc_init(void)
         s_kind = RTC_KIND_DS3231;
         ESP_LOGI(TAG, "found DS3231 at 0x%02x", RTC_ADDR_DS3231);
         ds3231_one_time_init();
-    } else if (probe_addr(RTC_ADDR_PCF8523) && attach_device(RTC_ADDR_PCF8523) == ESP_OK) {
-        s_kind = RTC_KIND_PCF8523;
-        ESP_LOGI(TAG, "found PCF8523 at 0x%02x", RTC_ADDR_PCF8523);
-        pcf8523_one_time_init();
+    } else if (probe_addr(RTC_ADDR_PCF85263A) &&
+               attach_device(RTC_ADDR_PCF85263A) == ESP_OK) {
+        s_kind = RTC_KIND_PCF85263A;
+        ESP_LOGI(TAG, "found PCF85263A at 0x%02x", RTC_ADDR_PCF85263A);
+        if (!pcf85263a_one_time_init()) {
+            ESP_LOGE(TAG, "PCF85263A initialization failed");
+            s_kind = RTC_KIND_NONE;
+            g_state.rtc_present = false;
+            return false;
+        }
     } else {
         ESP_LOGI(TAG, "no RTC found");
         g_state.rtc_present = false;
@@ -250,8 +319,8 @@ bool ext_rtc_read(struct tm *out)
     if (!out || s_kind == RTC_KIND_NONE) return false;
     memset(out, 0, sizeof(*out));
     switch (s_kind) {
-        case RTC_KIND_DS3231:  return ds3231_read(out);
-        case RTC_KIND_PCF8523: return pcf8523_read(out);
+        case RTC_KIND_DS3231:    return ds3231_read(out);
+        case RTC_KIND_PCF85263A: return pcf85263a_read(out);
         default: return false;
     }
 }
@@ -269,8 +338,8 @@ bool ext_rtc_write_from_system(void)
 
     bool ok = false;
     switch (s_kind) {
-        case RTC_KIND_DS3231:  ok = ds3231_write(&utc); break;
-        case RTC_KIND_PCF8523: ok = pcf8523_write(&utc); break;
+        case RTC_KIND_DS3231:    ok = ds3231_write(&utc); break;
+        case RTC_KIND_PCF85263A: ok = pcf85263a_write(&utc); break;
         default: break;
     }
     if (ok) {

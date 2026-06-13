@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// External I2C real-time clock backup (DS3231 or PCF8523).
+// External I2C real-time clock backup (DS3231 or PCF85263A).
 //
 // On boot we autoprobe both common addresses; if a chip is found, the
 // system clock is seeded from it so the clock face is usable before SNTP
