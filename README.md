@@ -253,6 +253,11 @@ the end of the catalog. Saving from the web UI re-renders the scroll
 immediately from the cached last OWM response &mdash; no extra HTTP call
 and no waiting for the next 10-minute poll.
 
+At startup, weather is fetched as soon as WiFi and a valid system time
+are available. If no weather response has succeeded yet, the firmware
+retries every 30 seconds; after the first success it returns to the
+normal 10-minute refresh cadence.
+
 ### Alarms
 
 Up to **7** independent alarms, each with:
