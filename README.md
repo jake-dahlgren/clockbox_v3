@@ -32,7 +32,7 @@ to ESP-IDF 5.5.
 | HTTPS weather fetch (`esp_crt_bundle`) | done |
 | Auto time-zone + (optional) auto-location via IP geolocation | done |
 | mDNS (`<hostname>.local`) | done |
-| External I2C RTC fallback (DS3231 / PCF8523) | done |
+| External I2C RTC fallback (DS3231 / PCF85263A) | done |
 
 ## Hardware
 
@@ -41,7 +41,7 @@ to ESP-IDF 5.5.
 - 3 momentary push-buttons (active-low, external pull-ups required - GPIO 34/35/36 are input-only)
 - Passive piezo buzzer
 - Status LED
-- Optional I2C RTC (DS3231 / PCF8523) - autoprobed at boot, seeds the system
+- Optional I2C RTC (DS3231 / PCF85263A) - autoprobed at boot, seeds the system
   clock before WiFi/SNTP and is refreshed from SNTP whenever a sync occurs
 
 ### Pin map
@@ -83,7 +83,7 @@ main/
   alarms.[ch]           1 Hz scheduler, piezo chirp, dismiss API
   wifi_sta.[ch]         Multi-network manager + SoftAP provisioning fallback
   time_sync.[ch]        SNTP + POSIX TZ (live-reapply for runtime TZ change)
-  rtc.[ch]              External I2C RTC backup (DS3231 / PCF8523)
+  rtc.[ch]              External I2C RTC backup (DS3231 / PCF85263A)
   weather.[ch]          OpenWeatherMap HTTPS + cJSON (reads city/state/country
                         or lat/lon from settings)
   geo_ip.[ch]           One-shot HTTPS client for ipapi.co (auto-TZ + auto-location)
@@ -253,6 +253,11 @@ the end of the catalog. Saving from the web UI re-renders the scroll
 immediately from the cached last OWM response &mdash; no extra HTTP call
 and no waiting for the next 10-minute poll.
 
+At startup, weather is fetched as soon as WiFi and a valid system time
+are available. If no weather response has succeeded yet, the firmware
+retries every 30 seconds; after the first success it returns to the
+normal 10-minute refresh cadence.
+
 ### Alarms
 
 Up to **7** independent alarms, each with:
@@ -347,9 +352,10 @@ required a rebuild or a physical re-flash:
 - **OpenWeatherMap API key** &mdash; the currently stored key is never
   returned by the API (only a `has_owm_api_key` boolean), so the UI
   shows *Change API Key* over the existing value rather than
-  pre-populating an input. Leaving the field blank when saving keeps
-  the existing key unchanged; submitting an explicit empty string
-  clears it.
+  pre-populating an input. Saving a non-empty replacement immediately
+  attempts a weather refresh and reports whether it succeeded. Leaving
+  the field blank when saving keeps the existing key unchanged;
+  submitting an explicit empty string through the JSON API clears it.
 - **Reboot** &mdash; two-step confirm, then POST to `/api/reboot`. The
   display blanks for a few seconds while the device comes back up.
 - **Factory Reset** &mdash; type-`CONFIRM` confirm, then POST to

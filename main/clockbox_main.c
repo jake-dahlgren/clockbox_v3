@@ -141,16 +141,11 @@ static void geo_task(void *arg)
 static void periodic_task(void *arg)
 {
     (void)arg;
+    const TickType_t WEATHER_INITIAL_RETRY = pdMS_TO_TICKS(30 * 1000);
     int last_minute = -1;
     int last_ten_minutes = -1;
-
-    // First weather attempt as soon as wifi+time are up.
-    for (int i = 0; i < 60 && !(g_state.wifi_connected && time_sync_ready()); ++i) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    if (g_state.wifi_connected) {
-        weather_update();
-    }
+    TickType_t last_weather_attempt = 0;
+    bool weather_attempted = false;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -161,11 +156,27 @@ static void periodic_task(void *arg)
             last_minute = tm.tm_min;
             // Per-minute work hook (currently nothing - matches v2 minor tasks)
         }
-        if ((tm.tm_min / 10) != last_ten_minutes) {
-            last_ten_minutes = tm.tm_min / 10;
-            if (g_state.wifi_connected) {
-                weather_update();
-            }
+
+        int ten_minutes = tm.tm_min / 10;
+        bool periodic_weather_due = ten_minutes != last_ten_minutes;
+        last_ten_minutes = ten_minutes;
+
+        if (!g_state.wifi_connected) continue;
+
+        TickType_t now = xTaskGetTickCount();
+        bool initial_weather_due =
+            !g_state.weather_ok &&
+            (!weather_attempted ||
+             (now - last_weather_attempt) >= WEATHER_INITIAL_RETRY);
+
+        // Before the first successful response, retry promptly so a late
+        // WiFi connection does not leave the fallback text up until the next
+        // ten-minute boundary. After success, retain the normal slow cadence.
+        if (initial_weather_due ||
+            (g_state.weather_ok && periodic_weather_due)) {
+            weather_update();
+            last_weather_attempt = xTaskGetTickCount();
+            weather_attempted = true;
         }
     }
 }

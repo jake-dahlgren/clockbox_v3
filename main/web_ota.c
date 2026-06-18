@@ -337,6 +337,7 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     clockbox_settings_t *s = settings_get_mut();
     int iv;
     bool tz_changed = false;
+    bool owm_key_submitted = false;
 
     if (json_get_int(root, "brightness", &iv)) {
         if (iv < 1) iv = 1;
@@ -410,6 +411,7 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     const cJSON *jkey = cJSON_GetObjectItemCaseSensitive(root, "owm_api_key");
     if (cJSON_IsString(jkey) && jkey->valuestring) {
         strlcpy(s->owm_api_key, jkey->valuestring, sizeof(s->owm_api_key));
+        owm_key_submitted = s->owm_api_key[0] != '\0';
     }
 
     // weather_fields: bitmask of cb_wx_bit_t entries. Accept as a JSON
@@ -433,7 +435,27 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     settings_mark_dirty();
     if (tz_changed) time_sync_reapply_tz();
     if (wx_changed) weather_render();
-    return send_ok(req);
+
+    // A newly submitted API key should take effect immediately. Without
+    // this, a failed boot-time fetch leaves the fallback text on-screen
+    // until the next ten-minute scheduler tick, making a valid key look
+    // broken. Keep the request synchronous so the UI can report whether
+    // OpenWeatherMap accepted the key.
+    bool weather_refresh_attempted = owm_key_submitted && g_state.wifi_connected;
+    bool weather_refresh_ok = false;
+    if (weather_refresh_attempted) {
+        weather_refresh_ok = weather_update();
+    }
+
+    cJSON *response = cJSON_CreateObject();
+    cJSON_AddBoolToObject(response, "ok", true);
+    if (owm_key_submitted) {
+        cJSON_AddBoolToObject(response, "weather_refresh_attempted",
+                              weather_refresh_attempted);
+        cJSON_AddBoolToObject(response, "weather_refresh_ok",
+                              weather_refresh_ok);
+    }
+    return send_json(req, response);
 }
 
 // ---------------------------------------------------------------------------
