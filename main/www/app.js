@@ -1,6 +1,6 @@
 // Clockbox web UI client. Talks to /api/* endpoints; cJSON on the device
-// side. All endpoints are unauthenticated on the LAN by design; only the
-// firmware upload at /update requires HTTP Basic auth.
+// side. Firmware upload always requires HTTP Basic auth; settings access
+// can also require that same credential pair when enabled.
 
 const $ = (id) => document.getElementById(id);
 const fmt2 = (n) => String(n).padStart(2, '0');
@@ -401,6 +401,43 @@ $('factory_confirm').addEventListener('click', async () => {
   } catch (e) { /* connection drops on reboot */ }
 });
 document.querySelector('nav button[data-tab=advanced]').addEventListener('click', loadAdvanced);
+
+// ----- security tab -----
+async function loadSecurity() {
+  const s = await (await fetch('/api/settings')).json();
+  $('web_auth_required').checked = !!s.web_auth_required;
+  $('web_auth_username').value = s.web_auth_username || '';
+  $('web_auth_password').value = '';
+  $('saved_security').textContent = '';
+}
+$('save_security').addEventListener('click', async () => {
+  const username = $('web_auth_username').value.trim();
+  if (!username) {
+    $('saved_security').textContent = 'username required';
+    return;
+  }
+  const body = {
+    web_auth_required: $('web_auth_required').checked ? 1 : 0,
+    web_auth_username: username,
+  };
+  const pw = $('web_auth_password').value;
+  if (pw) body.web_auth_password = pw;
+  const r = await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(body),
+  });
+  if (r.ok) {
+    $('web_auth_password').value = '';
+    $('saved_security').textContent = body.web_auth_required
+      ? 'saved; reload may prompt for credentials'
+      : 'saved';
+    setTimeout(() => $('saved_security').textContent = '', 3500);
+  } else {
+    $('saved_security').textContent = 'save failed';
+  }
+});
+document.querySelector('nav button[data-tab=security]').addEventListener('click', loadSecurity);
 
 // ----- weather tab -----
 async function loadWeather() {

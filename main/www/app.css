@@ -15,7 +15,7 @@ section.tab { display: block; }
 section.tab.hidden { display: none; }
 label { display: block; margin: 10px 0; }
 label > * { margin-left: 8px; vertical-align: middle; }
-input[type=text], input[type=number], select { background: #333; color: #ddd; border: 1px solid #555; padding: 4px 6px; border-radius: 3px; }
+input[type=text], input[type=password], input[type=number], select { background: #333; color: #ddd; border: 1px solid #555; padding: 4px 6px; border-radius: 3px; }
 input[type=color] { width: 44px; height: 28px; padding: 0; border: 1px solid #555; background: #333; }
 button { background: #2a6; color: white; border: 0; padding: 8px 16px; border-radius: 3px; cursor: pointer; font-size: 14px; }
 button:hover { background: #38c; }

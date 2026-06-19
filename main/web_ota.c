@@ -6,8 +6,8 @@
 //   GET  /                  -> SPA (embedded www/index.html)
 //   GET  /app.css|/app.js   -> embedded static assets
 //   GET  /api/status        -> live runtime flags + time/mode (JSON)
-//   GET  /api/settings      -> full persisted settings (JSON)
-//   POST /api/settings      -> partial merge (JSON body)
+//   GET  /api/settings      -> full persisted settings (JSON; optional auth)
+//   POST /api/settings      -> partial merge (JSON body; optional auth)
 //   GET  /api/alarms        -> {alarms:[...]}
 //   POST /api/alarms        -> {alarms:[...]}
 //   GET  /api/presets       -> {presets:[...]}
@@ -18,9 +18,9 @@
 //   POST /update            -> OTA upload (HTTP Basic auth)
 //
 // Settings writes mark the in-RAM blob dirty; settings.c flushes to NVS
-// after a 5 s debounce. The only authenticated routes are the firmware
-// upload endpoints; the JSON config API is open on the local network by
-// design (matches the original Clockbox v2 trust model).
+// after a 5 s debounce. Firmware upload endpoints always require HTTP
+// Basic auth. The settings/config API and STA-mode SPA can also require
+// that same credential pair when enabled from the Security tab.
 
 #include "web_ota.h"
 
@@ -40,6 +40,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/sha256.h"
 #include "mdns.h"
 #include "sdkconfig.h"
 #include "settings.h"
@@ -111,13 +112,70 @@ static const char SERVER_INDEX_HTML[] =
 // Helpers
 // ---------------------------------------------------------------------------
 
+static void auth_hash_password_bytes(const unsigned char *input, size_t len,
+                                     uint8_t out[CB_WEB_AUTH_SHA256_LEN])
+{
+    memset(out, 0, CB_WEB_AUTH_SHA256_LEN);
+    if (!input) {
+        input = (const unsigned char *)"";
+        len = 0;
+    }
+    (void)mbedtls_sha256(input, len, out, 0);
+}
+
+static bool auth_hash_is_zero(const uint8_t hash[CB_WEB_AUTH_SHA256_LEN])
+{
+    uint8_t accum = 0;
+    for (size_t i = 0; i < CB_WEB_AUTH_SHA256_LEN; ++i) accum |= hash[i];
+    return accum == 0;
+}
+
+static bool auth_hash_equal(const uint8_t a[CB_WEB_AUTH_SHA256_LEN],
+                            const uint8_t b[CB_WEB_AUTH_SHA256_LEN])
+{
+    uint8_t diff = 0;
+    for (size_t i = 0; i < CB_WEB_AUTH_SHA256_LEN; ++i) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
+static bool auth_username_valid(const char *username)
+{
+    if (!username || !username[0]) return false;
+    size_t len = strlen(username);
+    if (len >= CB_WEB_AUTH_USER_LEN) return false;
+    for (const unsigned char *p = (const unsigned char *)username; *p; ++p) {
+        if (*p == ':' || iscntrl(*p)) return false;
+    }
+    return true;
+}
+
+static bool auth_password_valid(const char *password)
+{
+    if (!password || !password[0]) return false;
+    return strlen(password) <= CB_WEB_AUTH_PASS_MAX;
+}
+
+static const char *auth_expected_username(void)
+{
+    const clockbox_settings_t *c = settings_get();
+    if (c->web_auth_username[0]) return c->web_auth_username;
+    return CONFIG_CLOCKBOX_OTA_USERNAME;
+}
+
+static void auth_expected_password_hash(uint8_t out[CB_WEB_AUTH_SHA256_LEN])
+{
+    const clockbox_settings_t *c = settings_get();
+    if (!auth_hash_is_zero(c->web_auth_password_sha256)) {
+        memcpy(out, c->web_auth_password_sha256, CB_WEB_AUTH_SHA256_LEN);
+        return;
+    }
+    auth_hash_password_bytes((const unsigned char *)CONFIG_CLOCKBOX_OTA_PASSWORD,
+                             strlen(CONFIG_CLOCKBOX_OTA_PASSWORD), out);
+}
+
 static bool basic_auth_ok(httpd_req_t *req)
 {
     // Expected header: "Authorization: Basic <base64(user:pass)>".
-    // The previous implementation did strstr(hdr, USERNAME) on the raw
-    // header, which compared against the base64 blob rather than the
-    // decoded credentials -- so correct logins were rejected and the
-    // password was never actually checked. Decode and compare properly.
     char hdr[256];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK) {
         httpd_resp_set_status(req, "401 Unauthorized");
@@ -138,15 +196,25 @@ static bool basic_auth_ok(httpd_req_t *req)
                               (const unsigned char *)p, strlen(p)) != 0) {
         goto bad;
     }
-    decoded[decoded_len] = '\0';
 
-    char expected[128];
-    int n = snprintf(expected, sizeof(expected), "%s:%s",
-                     CONFIG_CLOCKBOX_OTA_USERNAME,
-                     CONFIG_CLOCKBOX_OTA_PASSWORD);
-    if (n <= 0 || n >= (int)sizeof(expected)) goto bad;
+    unsigned char *sep = memchr(decoded, ':', decoded_len);
+    if (!sep) goto bad;
 
-    if (decoded_len != (size_t)n || memcmp(decoded, expected, decoded_len) != 0) {
+    const size_t user_len = (size_t)(sep - decoded);
+    const size_t pass_len = decoded_len - user_len - 1;
+
+    const char *expected_user = auth_expected_username();
+    if (strlen(expected_user) != user_len ||
+        memcmp(decoded, expected_user, user_len) != 0) {
+        goto bad;
+    }
+
+    uint8_t submitted_hash[CB_WEB_AUTH_SHA256_LEN];
+    uint8_t expected_hash[CB_WEB_AUTH_SHA256_LEN];
+    auth_hash_password_bytes(sep + 1, pass_len, submitted_hash);
+    auth_expected_password_hash(expected_hash);
+
+    if (!auth_hash_equal(submitted_hash, expected_hash)) {
         goto bad;
     }
     return true;
@@ -156,6 +224,18 @@ bad:
     httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"clockbox\"");
     httpd_resp_send(req, "bad auth", HTTPD_RESP_USE_STRLEN);
     return false;
+}
+
+static bool settings_auth_ok(httpd_req_t *req)
+{
+    if (!settings_get()->web_auth_required) return true;
+    return basic_auth_ok(req);
+}
+
+static bool setup_wifi_auth_ok(httpd_req_t *req)
+{
+    if (g_state.wifi_ap_mode) return true;
+    return settings_auth_ok(req);
 }
 
 static int get_query_int(httpd_req_t *req, const char *key, int dflt)
@@ -237,6 +317,20 @@ static bool json_get_int(const cJSON *obj, const char *key, int *out)
     return false;
 }
 
+static bool json_get_boolish(const cJSON *obj, const char *key, bool *out)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsBool(v)) {
+        *out = cJSON_IsTrue(v);
+        return true;
+    }
+    if (cJSON_IsNumber(v)) {
+        *out = v->valueint != 0;
+        return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // /api/status
 // ---------------------------------------------------------------------------
@@ -284,6 +378,8 @@ static cJSON *build_preset(const cb_preset_t *p)
 
 static esp_err_t settings_get_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     const clockbox_settings_t *c = settings_get();
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "brightness",       c->brightness);
@@ -302,6 +398,8 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "posix_tz",         c->posix_tz);
     cJSON_AddStringToObject(root, "hostname",         c->hostname);
     cJSON_AddNumberToObject(root, "weather_fields",   (double)c->weather_fields);
+    cJSON_AddBoolToObject(root,   "web_auth_required", c->web_auth_required != 0);
+    cJSON_AddStringToObject(root, "web_auth_username", auth_expected_username());
     // OWM API key is never returned to the client; only report whether
     // one is set so the UI can prompt accordingly.
     cJSON_AddBoolToObject(root,   "has_owm_api_key",  c->owm_api_key[0] != '\0');
@@ -328,6 +426,8 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
 
 static esp_err_t settings_post_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     char *body = read_body(req, 4096, NULL);
     if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
     cJSON *root = cJSON_Parse(body);
@@ -338,6 +438,23 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
     int iv;
     bool tz_changed = false;
     bool owm_key_submitted = false;
+
+    const cJSON *jauth_user = cJSON_GetObjectItemCaseSensitive(root, "web_auth_username");
+    const cJSON *jauth_pw = cJSON_GetObjectItemCaseSensitive(root, "web_auth_password");
+    if (cJSON_IsString(jauth_user) && jauth_user->valuestring &&
+        !auth_username_valid(jauth_user->valuestring)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "web_auth_username must be 1-32 chars with no colon/control chars");
+        return ESP_FAIL;
+    }
+    if (cJSON_IsString(jauth_pw) && jauth_pw->valuestring &&
+        jauth_pw->valuestring[0] && !auth_password_valid(jauth_pw->valuestring)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "web_auth_password must be 1-64 chars");
+        return ESP_FAIL;
+    }
 
     if (json_get_int(root, "brightness", &iv)) {
         if (iv < 1) iv = 1;
@@ -414,6 +531,22 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
         owm_key_submitted = s->owm_api_key[0] != '\0';
     }
 
+    bool bv = false;
+    if (json_get_boolish(root, "web_auth_required", &bv)) {
+        s->web_auth_required = bv ? 1 : 0;
+    }
+    if (cJSON_IsString(jauth_user) && jauth_user->valuestring) {
+        strlcpy(s->web_auth_username, jauth_user->valuestring,
+                sizeof(s->web_auth_username));
+    }
+    if (cJSON_IsString(jauth_pw) && jauth_pw->valuestring &&
+        jauth_pw->valuestring[0]) {
+        auth_hash_password_bytes((const unsigned char *)jauth_pw->valuestring,
+                                 strlen(jauth_pw->valuestring),
+                                 s->web_auth_password_sha256);
+        memset(s->_pad4, 0, sizeof(s->_pad4));
+    }
+
     // weather_fields: bitmask of cb_wx_bit_t entries. Accept as a JSON
     // number; cast to uint32. If it changed, re-render the scroll from
     // the cached OWM response so the user sees the new field set
@@ -464,6 +597,8 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
 
 static esp_err_t alarms_get_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     const clockbox_settings_t *c = settings_get();
     cJSON *root = cJSON_CreateObject();
     cJSON *al = cJSON_AddArrayToObject(root, "alarms");
@@ -473,6 +608,8 @@ static esp_err_t alarms_get_handler(httpd_req_t *req)
 
 static esp_err_t alarms_post_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     char *body = read_body(req, 4096, NULL);
     if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
     cJSON *root = cJSON_Parse(body);
@@ -507,6 +644,8 @@ static esp_err_t alarms_post_handler(httpd_req_t *req)
 
 static esp_err_t presets_get_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     const clockbox_settings_t *c = settings_get();
     cJSON *root = cJSON_CreateObject();
     cJSON *pr = cJSON_AddArrayToObject(root, "presets");
@@ -516,6 +655,8 @@ static esp_err_t presets_get_handler(httpd_req_t *req)
 
 static esp_err_t presets_post_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     char *body = read_body(req, 2048, NULL);
     if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
     cJSON *root = cJSON_Parse(body);
@@ -546,6 +687,8 @@ static esp_err_t presets_post_handler(httpd_req_t *req)
 
 static esp_err_t preset_apply_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     int n = get_query_int(req, "n", -1);
     if (n < 0 || n >= CB_NUM_PRESETS) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad n");
@@ -575,6 +718,8 @@ static esp_err_t preset_apply_handler(httpd_req_t *req)
 
 static esp_err_t wifi_get_handler(httpd_req_t *req)
 {
+    if (!setup_wifi_auth_ok(req)) return ESP_OK;
+
     const clockbox_settings_t *c = settings_get();
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "active_ssid", g_state.wifi_active_ssid);
@@ -595,6 +740,8 @@ static esp_err_t wifi_get_handler(httpd_req_t *req)
 
 static esp_err_t wifi_post_handler(httpd_req_t *req)
 {
+    if (!setup_wifi_auth_ok(req)) return ESP_OK;
+
     char *body = read_body(req, 4096, NULL);
     if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
     cJSON *root = cJSON_Parse(body);
@@ -650,6 +797,8 @@ static esp_err_t wifi_post_handler(httpd_req_t *req)
 
 static esp_err_t wifi_forget_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     int n = get_query_int(req, "n", -1);
     if (n < 0 || n >= CB_NUM_WIFI) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad n");
@@ -664,6 +813,8 @@ static esp_err_t wifi_forget_handler(httpd_req_t *req)
 
 static esp_err_t wifi_scan_handler(httpd_req_t *req)
 {
+    if (!setup_wifi_auth_ok(req)) return ESP_OK;
+
     enum { MAX = 24 };
     wifi_mgr_scan_entry_t entries[MAX];
     size_t got = 0;
@@ -690,6 +841,8 @@ static esp_err_t wifi_scan_handler(httpd_req_t *req)
 
 static esp_err_t tz_list_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_AddArrayToObject(root, "zones");
     const cb_tz_entry_t *t = cb_tz_table();
@@ -720,6 +873,8 @@ static void deferred_reboot_task(void *arg)
 
 static esp_err_t reboot_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     esp_err_t e = send_ok(req);
     xTaskCreate(deferred_reboot_task, "reboot", 2048, NULL, 5, NULL);
     return e;
@@ -736,6 +891,8 @@ static void deferred_factory_reset_task(void *arg)
 
 static esp_err_t factory_reset_handler(httpd_req_t *req)
 {
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     char *body = read_body(req, 256, NULL);
     if (!body) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body"); return ESP_FAIL; }
     cJSON *root = cJSON_Parse(body);
@@ -766,6 +923,8 @@ static esp_err_t root_get(httpd_req_t *req)
         return send_static(req, "text/html; charset=utf-8",
                            setup_html_start, setup_html_end);
     }
+    if (!settings_auth_ok(req)) return ESP_OK;
+
     return send_static(req, "text/html; charset=utf-8",
                        index_html_start, index_html_end);
 }

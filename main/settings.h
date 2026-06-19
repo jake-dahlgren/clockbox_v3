@@ -14,7 +14,8 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    5
+#define CB_SETTINGS_VERSION    6
+#define CB_SETTINGS_EARLIEST_SUPPORTED_VERSION 5
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
 #define CB_NUM_WIFI            4
@@ -29,6 +30,9 @@
 #define CB_WIFI_PASS_LEN       65   // 64 chars + NUL (WPA2-PSK max)
 #define CB_HOSTNAME_LEN        33   // 32 chars + NUL (DNS label max)
 #define CB_OWM_API_KEY_LEN     48   // OWM keys are 32 hex chars; round up
+#define CB_WEB_AUTH_USER_LEN   33   // 32 chars + NUL
+#define CB_WEB_AUTH_PASS_MAX   64   // not persisted; only the SHA-256 is stored
+#define CB_WEB_AUTH_SHA256_LEN 32
 
 // Bit positions for the configurable weather scroll fields. Values are
 // PERSISTED in the settings blob (weather_fields bitmask) and must remain
@@ -106,19 +110,18 @@ typedef struct {
     cb_alarm_t  alarms [CB_NUM_ALARMS];
     cb_preset_t presets[CB_NUM_PRESETS];
 
-    // Added in v2. On v1->v2 migration, slot 0 is seeded from the
-    // CLOCKBOX_WIFI_SSID/PASSWORD Kconfig values.
+    // Added in v2. This is layout history only; migrations from settings
+    // v4 and earlier are no longer supported. Earliest supported version: v5.
     cb_wifi_net_t wifi_nets[CB_NUM_WIFI];
 
-    // Added in v3. Seeded from CLOCKBOX_HOSTNAME / CLOCKBOX_OWM_API_KEY
-    // Kconfig values on v2->v3 migration so existing devices keep working
-    // without any user action.
+    // Added in v3. Devices at v4 and earlier must be upgraded through an
+    // older firmware before installing builds that only support v5+.
     char     hostname   [CB_HOSTNAME_LEN];
     char     owm_api_key[CB_OWM_API_KEY_LEN];
     uint8_t  _pad2[3];         // align weather_fields/crc32 to 4 bytes
 
     // Added in v4. Bitmask of cb_wx_bit_t fields included in the scrolling
-    // weather text. Seeded from CB_WX_DEFAULT_FIELDS on v3->v4 migration.
+    // weather text.
     uint32_t weather_fields;
 
     // Added in v5. Auto-configuration via IP geolocation (ipapi.co).
@@ -138,6 +141,15 @@ typedef struct {
     uint8_t  _pad3[2];
     double   owm_lat;
     double   owm_lon;
+
+    // Added in v6. Optional HTTP Basic auth for STA-mode settings access.
+    // OTA endpoints always require this same credential pair. Only a
+    // SHA-256 of the password is persisted; the plaintext password is never
+    // stored in NVS or returned through the JSON API.
+    uint8_t  web_auth_required;
+    char     web_auth_username[CB_WEB_AUTH_USER_LEN];
+    uint8_t  web_auth_password_sha256[CB_WEB_AUTH_SHA256_LEN];
+    uint8_t  _pad4[2];        // align crc32 to 4 bytes
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;

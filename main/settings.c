@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -33,6 +34,95 @@ static uint32_t compute_crc(const clockbox_settings_t *c)
     // CRC32 over all bytes except the trailing crc32 field itself.
     size_t n = offsetof(clockbox_settings_t, crc32);
     return esp_crc32_le(0, (const uint8_t *)c, n);
+}
+
+static void mark_dirty_now(void)
+{
+    int64_t now = esp_timer_get_time();
+    s_dirty_at_us = (now != 0) ? now : 1;
+}
+
+static bool stored_blob_header_crc_ok(const uint8_t *buf, size_t sz,
+                                      uint16_t *stored_ver)
+{
+    if (sz < offsetof(clockbox_settings_t, size) + sizeof(uint16_t) ||
+        sz < sizeof(uint32_t)) {
+        return false;
+    }
+
+    uint32_t magic, stored_crc;
+    uint16_t ver, stored_sz;
+    memcpy(&magic,      buf + offsetof(clockbox_settings_t, magic),   sizeof(magic));
+    memcpy(&ver,        buf + offsetof(clockbox_settings_t, version), sizeof(ver));
+    memcpy(&stored_sz,  buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
+    memcpy(&stored_crc, buf + (sz - sizeof(stored_crc)),              sizeof(stored_crc));
+
+    uint32_t calc_crc = esp_crc32_le(0, buf, sz - sizeof(uint32_t));
+    if (magic != CB_SETTINGS_MAGIC || stored_sz != sz || stored_crc != calc_crc) {
+        return false;
+    }
+
+    if (stored_ver) *stored_ver = ver;
+    return true;
+}
+
+static void hash_web_auth_password(const char *password,
+                                   uint8_t out[CB_WEB_AUTH_SHA256_LEN])
+{
+    memset(out, 0, CB_WEB_AUTH_SHA256_LEN);
+    if (!password) password = "";
+    (void)mbedtls_sha256((const unsigned char *)password, strlen(password),
+                         out, 0);
+}
+
+static void seed_web_auth_defaults(clockbox_settings_t *c)
+{
+    c->web_auth_required = 0;
+    strlcpy(c->web_auth_username, CONFIG_CLOCKBOX_OTA_USERNAME,
+            sizeof(c->web_auth_username));
+    hash_web_auth_password(CONFIG_CLOCKBOX_OTA_PASSWORD,
+                           c->web_auth_password_sha256);
+    memset(c->_pad4, 0, sizeof(c->_pad4));
+}
+
+static bool web_auth_fields_are_empty(const clockbox_settings_t *c)
+{
+    if (c->web_auth_required || c->web_auth_username[0]) return false;
+    for (size_t i = 0; i < sizeof(c->web_auth_password_sha256); ++i) {
+        if (c->web_auth_password_sha256[i] != 0) return false;
+    }
+    return true;
+}
+
+static bool migrate_v5_to_current(const uint8_t *buf, size_t sz)
+{
+    const size_t v5_size =
+        offsetof(clockbox_settings_t, web_auth_required) + sizeof(uint32_t);
+
+    memset(&s_cfg, 0, sizeof(s_cfg));
+
+    if (sz == v5_size) {
+        memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, web_auth_required));
+        seed_web_auth_defaults(&s_cfg);
+    } else if (sz == sizeof(clockbox_settings_t)) {
+        // Accept development blobs that were written with the current layout
+        // before the version number was bumped from v5 to v6.
+        memcpy(&s_cfg, buf, sizeof(s_cfg));
+        if (web_auth_fields_are_empty(&s_cfg)) {
+            seed_web_auth_defaults(&s_cfg);
+        }
+    } else {
+        ESP_LOGW(TAG, "unsupported settings v5 size (%u, expected %u or %u)",
+                 (unsigned)sz, (unsigned)v5_size, (unsigned)sizeof(s_cfg));
+        return false;
+    }
+
+    s_cfg.magic   = CB_SETTINGS_MAGIC;
+    s_cfg.version = CB_SETTINGS_VERSION;
+    s_cfg.size    = sizeof(s_cfg);
+    mark_dirty_now();
+    ESP_LOGI(TAG, "migrated settings v5 -> v%u", CB_SETTINGS_VERSION);
+    return true;
 }
 
 static void seed_defaults(clockbox_settings_t *c)
@@ -93,6 +183,11 @@ static void seed_defaults(clockbox_settings_t *c)
     c->owm_lat = 0.0;
     c->owm_lon = 0.0;
 
+    // v6: optional settings-page auth is off by default, but the credential
+    // pair is pre-seeded from the existing OTA Kconfig defaults. OTA always
+    // requires this pair.
+    seed_web_auth_defaults(c);
+
     // Seed WiFi slot 0 from compile-time Kconfig so the device can join the
     // user's network on first flash without needing the on-device setup
     // page. Empty SSID -> no seed (device will boot straight to AP-mode
@@ -122,10 +217,9 @@ void settings_load(void)
         return;
     }
 
-    // Read whatever is on disk into a small staging buffer big enough for
-    // either v1 or v2. The blob is read with the actual stored size, so
-    // nvs_get_blob fails-loud if we under-allocate; v2 is the larger of
-    // the two so sizing for v2 is sufficient.
+    // Read whatever is on disk into a staging buffer big enough for the
+    // current layout. The blob is read with the actual stored size so the
+    // v5 migration can validate the previous supported struct length.
     uint8_t buf[sizeof(clockbox_settings_t)];
     memset(buf, 0, sizeof(buf));
     size_t sz = sizeof(buf);
@@ -148,171 +242,20 @@ void settings_load(void)
         return;
     }
 
-    // v4 migration: blob ends at weather_fields+crc32 (i.e. exactly the
-    // tail size_t difference between v4 and v5). Validate the v4 CRC,
-    // copy the v4 prefix (everything up to and including weather_fields)
-    // verbatim, and seed the new v5 fields.
-    {
-        const size_t v4_size =
-            offsetof(clockbox_settings_t, auto_tz) + sizeof(s_cfg.crc32);
-        if (err == ESP_OK && sz == v4_size) {
-            uint16_t stored_ver, stored_sz;
-            uint32_t stored_magic, stored_crc;
-            memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
-            memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
-            memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
-            memcpy(&stored_crc,   buf + (v4_size - sizeof(uint32_t)),           sizeof(stored_crc));
-            uint32_t calc_crc = esp_crc32_le(0, buf, v4_size - sizeof(uint32_t));
-            if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 4 &&
-                stored_sz == v4_size && stored_crc == calc_crc) {
-                memset(&s_cfg, 0, sizeof(s_cfg));
-                // Copy up to (but not including) auto_tz; this includes
-                // the v4 trailing weather_fields field.
-                memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, auto_tz));
-                s_cfg.auto_tz       = 1;
-                s_cfg.auto_location = 0;
-                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
-                s_cfg.owm_lat = 0.0;
-                s_cfg.owm_lon = 0.0;
-                s_cfg.magic   = CB_SETTINGS_MAGIC;
-                s_cfg.version = CB_SETTINGS_VERSION;
-                s_cfg.size    = sizeof(s_cfg);
-                s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v4 -> v5");
-                return;
-            }
-        }
-    }
-
-    // v3 migration: blob is exactly one trailing uint32_t (weather_fields)
-    // shorter than the v4 layout. Validate the v3 CRC, copy the prefix
-    // verbatim, and seed weather_fields from the default mask so behavior
-    // is byte-identical to the pre-configurable scroll.
-    {
-        const size_t v3_size =
-            offsetof(clockbox_settings_t, weather_fields) + sizeof(s_cfg.crc32);
-        if (err == ESP_OK && sz == v3_size) {
-            uint16_t stored_ver, stored_sz;
-            uint32_t stored_magic, stored_crc;
-            memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
-            memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
-            memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
-            memcpy(&stored_crc,   buf + (v3_size - sizeof(uint32_t)),           sizeof(stored_crc));
-            uint32_t calc_crc = esp_crc32_le(0, buf, v3_size - sizeof(uint32_t));
-            if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 3 &&
-                stored_sz == v3_size && stored_crc == calc_crc) {
-                memset(&s_cfg, 0, sizeof(s_cfg));
-                // Copy everything up to (but not including) weather_fields.
-                // _pad2 stays zeroed exactly as on disk.
-                memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, weather_fields));
-                s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
-                // v5 tail.
-                s_cfg.auto_tz       = 1;
-                s_cfg.auto_location = 0;
-                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
-                s_cfg.owm_lat = 0.0;
-                s_cfg.owm_lon = 0.0;
-                s_cfg.magic   = CB_SETTINGS_MAGIC;
-                s_cfg.version = CB_SETTINGS_VERSION;
-                s_cfg.size    = sizeof(s_cfg);
-                s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v3 -> v5 (alarms/presets/wifi/api-key preserved)");
-                return;
-            }
-        }
-    }
-
-    // v2 migration: blob is smaller than v3 because it lacks the trailing
-    // hostname/owm_api_key fields. Compute the v2 logical size as
-    // offsetof(hostname) + sizeof(crc32) and validate using the v2 CRC
-    // (which only covered bytes up to its own trailing crc32).
-    {
-        const size_t v2_size =
-            offsetof(clockbox_settings_t, hostname) + sizeof(s_cfg.crc32);
-        if (err == ESP_OK && sz == v2_size) {
-            uint16_t stored_ver, stored_sz;
-            uint32_t stored_magic, stored_crc;
-            memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
-            memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
-            memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
-            memcpy(&stored_crc,   buf + (v2_size - sizeof(uint32_t)),           sizeof(stored_crc));
-            uint32_t calc_crc = esp_crc32_le(0, buf, v2_size - sizeof(uint32_t));
-            if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 2 &&
-                stored_sz == v2_size && stored_crc == calc_crc) {
-                memset(&s_cfg, 0, sizeof(s_cfg));
-                // Copy the v2 prefix (everything up to but not including the
-                // newly-added hostname field) verbatim.
-                memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, hostname));
-                // Seed new v3 fields from Kconfig defaults.
-                strlcpy(s_cfg.hostname,    CONFIG_CLOCKBOX_HOSTNAME,
-                        sizeof(s_cfg.hostname));
-                strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
-                        sizeof(s_cfg.owm_api_key));
-                s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
-                s_cfg.auto_tz       = 1;
-                s_cfg.auto_location = 0;
-                strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
-                s_cfg.owm_lat = 0.0;
-                s_cfg.owm_lon = 0.0;
-                s_cfg.magic   = CB_SETTINGS_MAGIC;
-                s_cfg.version = CB_SETTINGS_VERSION;
-                s_cfg.size    = sizeof(s_cfg);
-                s_dirty_at_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "migrated settings v2 -> v5 (alarms/presets/wifi preserved)");
-                return;
-            }
-        }
-    }
-
-    // v1 migration: stored blob is smaller (no wifi_nets, no hostname,
-    // no api_key), version is 1, and its CRC32 is computed over
-    // (sz - 4) bytes. Preserve user data (alarms, presets, location,
-    // color, etc.), seed wifi slot 0 + hostname + api_key from Kconfig,
-    // then schedule a rewrite as v3.
-    const size_t v1_size =
-        offsetof(clockbox_settings_t, wifi_nets) + sizeof(s_cfg.crc32);
-    if (err == ESP_OK && sz == v1_size) {
-        uint16_t stored_ver, stored_sz;
-        uint32_t stored_magic, stored_crc;
-        memcpy(&stored_magic, buf + offsetof(clockbox_settings_t, magic),   sizeof(stored_magic));
-        memcpy(&stored_ver,   buf + offsetof(clockbox_settings_t, version), sizeof(stored_ver));
-        memcpy(&stored_sz,    buf + offsetof(clockbox_settings_t, size),    sizeof(stored_sz));
-        memcpy(&stored_crc,   buf + (v1_size - sizeof(uint32_t)),           sizeof(stored_crc));
-        uint32_t calc_crc = esp_crc32_le(0, buf, v1_size - sizeof(uint32_t));
-
-        if (stored_magic == CB_SETTINGS_MAGIC && stored_ver == 1 &&
-            stored_sz == v1_size && stored_crc == calc_crc) {
-            // Copy the prefix (everything up to and including presets) from
-            // the v1 blob, then fill in the v3 tail.
-            const size_t prefix = offsetof(clockbox_settings_t, wifi_nets);
-            memset(&s_cfg, 0, sizeof(s_cfg));
-            memcpy(&s_cfg, buf, prefix);
-            // Seed wifi_nets[0] from Kconfig (same logic as seed_defaults()).
-            const char *kc_ssid = CONFIG_CLOCKBOX_WIFI_SSID;
-            if (kc_ssid && kc_ssid[0]) {
-                strlcpy(s_cfg.wifi_nets[0].ssid, kc_ssid,
-                        sizeof(s_cfg.wifi_nets[0].ssid));
-                strlcpy(s_cfg.wifi_nets[0].password, CONFIG_CLOCKBOX_WIFI_PASSWORD,
-                        sizeof(s_cfg.wifi_nets[0].password));
-                s_cfg.wifi_nets[0].in_use = 1;
-            }
-            strlcpy(s_cfg.hostname,    CONFIG_CLOCKBOX_HOSTNAME,
-                    sizeof(s_cfg.hostname));
-            strlcpy(s_cfg.owm_api_key, CONFIG_CLOCKBOX_OWM_API_KEY,
-                    sizeof(s_cfg.owm_api_key));
-            s_cfg.weather_fields = CB_WX_DEFAULT_FIELDS;
-            s_cfg.auto_tz       = 1;
-            s_cfg.auto_location = 0;
-            strlcpy(s_cfg.owm_country, "US", sizeof(s_cfg.owm_country));
-            s_cfg.owm_lat = 0.0;
-            s_cfg.owm_lon = 0.0;
-            s_cfg.magic   = CB_SETTINGS_MAGIC;
-            s_cfg.version = CB_SETTINGS_VERSION;
-            s_cfg.size    = sizeof(s_cfg);
-            // Force flush -> blob becomes v4 on disk on next debounce tick.
-            s_dirty_at_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "migrated settings v1 -> v5 (alarms/presets preserved)");
+    // Earliest supported stored layout is v5. Migrations from v4 and earlier
+    // were intentionally removed once all known devices had reached v5+.
+    uint16_t stored_ver = 0;
+    if (err == ESP_OK && stored_blob_header_crc_ok(buf, sz, &stored_ver)) {
+        if (stored_ver == CB_SETTINGS_EARLIEST_SUPPORTED_VERSION &&
+            migrate_v5_to_current(buf, sz)) {
             return;
+        }
+
+        if (stored_ver < CB_SETTINGS_EARLIEST_SUPPORTED_VERSION) {
+            ESP_LOGW(TAG, "settings v%u is no longer supported; earliest supported is v%u",
+                     stored_ver, CB_SETTINGS_EARLIEST_SUPPORTED_VERSION);
+        } else {
+            ESP_LOGW(TAG, "unsupported settings version v%u", stored_ver);
         }
     }
 
@@ -320,7 +263,7 @@ void settings_load(void)
              esp_err_to_name(err), (unsigned)sz);
     seed_defaults(&s_cfg);
     // Force a write on next debounce so the blob is initialized.
-    s_dirty_at_us = esp_timer_get_time();
+    mark_dirty_now();
 }
 
 const clockbox_settings_t *settings_get(void)      { return &s_cfg; }
@@ -328,7 +271,7 @@ clockbox_settings_t       *settings_get_mut(void)  { return &s_cfg; }
 
 void settings_mark_dirty(void)
 {
-    s_dirty_at_us = esp_timer_get_time();
+    mark_dirty_now();
 }
 
 void settings_apply_to_state(void)

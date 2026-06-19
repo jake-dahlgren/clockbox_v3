@@ -27,7 +27,7 @@
   <button data-tab="weather">Weather</button>
   <button data-tab="wifi">WiFi</button>
   <button data-tab="advanced">Advanced</button>
-  <button data-tab="firmware">Firmware</button>
+  <button data-tab="security">Security</button>
 </nav>
 <main>
 
@@ -178,8 +178,26 @@
   <span class="saved" id="saved_factory"></span>
 </section>
 
-<section id="tab-firmware" class="tab hidden">
-  <h2>Firmware</h2>
+<section id="tab-security" class="tab hidden">
+  <h2>Security</h2>
+
+  <h3>Settings Authentication</h3>
+  <label><input type="checkbox" id="web_auth_required"> Require authentication for settings access</label>
+  <label>Username
+    <input type="text" id="web_auth_username" maxlength="32" autocomplete="username">
+  </label>
+  <label>New password
+    <input type="password" id="web_auth_password" maxlength="64"
+           autocomplete="new-password" placeholder="Leave blank to keep current password">
+  </label>
+  <p class="hint danger-text"><strong>Remember this password.</strong> If it is
+    lost, you may need to factory reset your clock to regain settings access.</p>
+  <button id="save_security">Save Security</button>
+  <span class="saved" id="saved_security"></span>
+
+  <hr>
+
+  <h3>Firmware</h3>
   <p>Use <a href="/serverIndex">/serverIndex</a> to upload a new image (HTTP Basic auth required).</p>
 </section>
 
