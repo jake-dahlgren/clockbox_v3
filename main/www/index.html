@@ -190,10 +190,22 @@
     <input type="password" id="web_auth_password" maxlength="64"
            autocomplete="new-password" placeholder="Leave blank to keep current password">
   </label>
+  <label>Trusted device duration (seconds)
+    <input type="number" id="web_auth_remember_seconds" min="1"
+           max="31536000" step="1" value="7776000">
+  </label>
+  <p class="hint">This duration applies only to trusted-device cookies
+    created after the setting is saved.</p>
   <p class="hint danger-text"><strong>Remember this password.</strong> If it is
     lost, you may need to factory reset your clock to regain settings access.</p>
   <button id="save_security">Save Security</button>
   <span class="saved" id="saved_security"></span>
+
+  <hr>
+
+  <h3>Sessions</h3>
+  <button id="logout" type="button">Sign out</button>
+  <button id="revoke_sessions" type="button" class="danger">Sign out all devices</button>
 
   <hr>
 

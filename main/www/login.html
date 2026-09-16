@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Clockbox login</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body class="login-page">
+<main class="login-card">
+  <h1>Clockbox</h1>
+  <form id="login_form">
+    <label>Username
+      <input type="text" id="username" maxlength="32"
+             autocomplete="username" required autofocus>
+    </label>
+    <label>Password
+      <input type="password" id="password" maxlength="64"
+             autocomplete="current-password" required>
+    </label>
+    <label class="remember-option">
+      <input type="checkbox" id="remember" checked>
+      Remember this device
+    </label>
+    <button type="submit">Log in</button>
+    <span class="saved" id="login_status" role="status"></span>
+  </form>
+</main>
+<script>
+const form = document.getElementById('login_form');
+const status = document.getElementById('login_status');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  status.textContent = 'logging in...';
+  try {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Clockbox-Request': '1',
+      },
+      body: JSON.stringify({
+        username: document.getElementById('username').value,
+        password: document.getElementById('password').value,
+        remember: document.getElementById('remember').checked,
+      }),
+    });
+    if (response.ok) {
+      location.replace('/');
+      return;
+    }
+    const result = await response.json().catch(() => ({}));
+    status.textContent = result.error || 'login failed';
+  } catch (error) {
+    status.textContent = 'could not reach Clockbox';
+  }
+});
+</script>
+</body>
+</html>

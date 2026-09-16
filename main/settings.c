@@ -83,6 +83,7 @@ static void seed_web_auth_defaults(clockbox_settings_t *c)
     hash_web_auth_password(CONFIG_CLOCKBOX_OTA_PASSWORD,
                            c->web_auth_password_sha256);
     memset(c->_pad4, 0, sizeof(c->_pad4));
+    c->web_auth_remember_seconds = CB_WEB_AUTH_REMEMBER_DEFAULT_SECONDS;
 }
 
 static bool web_auth_fields_are_empty(const clockbox_settings_t *c)
@@ -94,26 +95,34 @@ static bool web_auth_fields_are_empty(const clockbox_settings_t *c)
     return true;
 }
 
-static bool migrate_v5_to_current(const uint8_t *buf, size_t sz)
+static bool migrate_v5_or_v6_to_current(const uint8_t *buf, size_t sz,
+                                        uint16_t stored_ver)
 {
     const size_t v5_size =
         offsetof(clockbox_settings_t, web_auth_required) + sizeof(uint32_t);
+    const size_t v6_size =
+        offsetof(clockbox_settings_t, web_auth_remember_seconds) + sizeof(uint32_t);
 
     memset(&s_cfg, 0, sizeof(s_cfg));
 
-    if (sz == v5_size) {
+    if (stored_ver == 5 && sz == v5_size) {
         memcpy(&s_cfg, buf, offsetof(clockbox_settings_t, web_auth_required));
         seed_web_auth_defaults(&s_cfg);
-    } else if (sz == sizeof(clockbox_settings_t)) {
-        // Accept development blobs that were written with the current layout
-        // before the version number was bumped from v5 to v6.
-        memcpy(&s_cfg, buf, sizeof(s_cfg));
+    } else if ((stored_ver == 5 || stored_ver == 6) && sz == v6_size) {
+        // v6 ends where v7's remember duration begins. Also accept
+        // development blobs written with the v6 layout but a v5 version.
+        memcpy(&s_cfg, buf,
+               offsetof(clockbox_settings_t, web_auth_remember_seconds));
         if (web_auth_fields_are_empty(&s_cfg)) {
             seed_web_auth_defaults(&s_cfg);
+        } else {
+            s_cfg.web_auth_remember_seconds =
+                CB_WEB_AUTH_REMEMBER_DEFAULT_SECONDS;
         }
     } else {
-        ESP_LOGW(TAG, "unsupported settings v5 size (%u, expected %u or %u)",
-                 (unsigned)sz, (unsigned)v5_size, (unsigned)sizeof(s_cfg));
+        ESP_LOGW(TAG, "unsupported settings v%u size (%u, expected %u or %u)",
+                 stored_ver, (unsigned)sz, (unsigned)v5_size,
+                 (unsigned)v6_size);
         return false;
     }
 
@@ -121,7 +130,8 @@ static bool migrate_v5_to_current(const uint8_t *buf, size_t sz)
     s_cfg.version = CB_SETTINGS_VERSION;
     s_cfg.size    = sizeof(s_cfg);
     mark_dirty_now();
-    ESP_LOGI(TAG, "migrated settings v5 -> v%u", CB_SETTINGS_VERSION);
+    ESP_LOGI(TAG, "migrated settings v%u -> v%u", stored_ver,
+             CB_SETTINGS_VERSION);
     return true;
 }
 
@@ -185,7 +195,7 @@ static void seed_defaults(clockbox_settings_t *c)
 
     // v6: optional settings-page auth is off by default, but the credential
     // pair is pre-seeded from the existing OTA Kconfig defaults. OTA always
-    // requires this pair.
+    // requires this pair. v7 adds the default remembered-device duration.
     seed_web_auth_defaults(c);
 
     // Seed WiFi slot 0 from compile-time Kconfig so the device can join the
@@ -246,8 +256,8 @@ void settings_load(void)
     // were intentionally removed once all known devices had reached v5+.
     uint16_t stored_ver = 0;
     if (err == ESP_OK && stored_blob_header_crc_ok(buf, sz, &stored_ver)) {
-        if (stored_ver == CB_SETTINGS_EARLIEST_SUPPORTED_VERSION &&
-            migrate_v5_to_current(buf, sz)) {
+        if ((stored_ver == 5 || stored_ver == 6) &&
+            migrate_v5_or_v6_to_current(buf, sz, stored_ver)) {
             return;
         }
 

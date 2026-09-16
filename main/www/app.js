@@ -1,9 +1,27 @@
 // Clockbox web UI client. Talks to /api/* endpoints; cJSON on the device
 // side. Firmware upload always requires HTTP Basic auth; settings access
-// can also require that same credential pair when enabled.
+// uses a signed login cookie when authentication is enabled.
 
 const $ = (id) => document.getElementById(id);
 const fmt2 = (n) => String(n).padStart(2, '0');
+
+// Cookie-authenticated writes carry a non-simple header. A cross-origin
+// page cannot add it without a successful CORS preflight, which Clockbox
+// does not permit. Redirect expired sessions to the login page without
+// invoking the browser's HTTP Basic prompt.
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init = {}) => {
+  const options = {...init};
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    const headers = new Headers(options.headers || {});
+    headers.set('X-Clockbox-Request', '1');
+    options.headers = headers;
+  }
+  const response = await nativeFetch(input, options);
+  if (response.status === 401) location.replace('/login');
+  return response;
+};
 
 function rgb565ToHex(v) {
   const r = ((v >> 11) & 0x1F) << 3;
@@ -407,6 +425,8 @@ async function loadSecurity() {
   const s = await (await fetch('/api/settings')).json();
   $('web_auth_required').checked = !!s.web_auth_required;
   $('web_auth_username').value = s.web_auth_username || '';
+  $('web_auth_remember_seconds').value =
+    s.web_auth_remember_seconds || 7776000;
   $('web_auth_password').value = '';
   $('saved_security').textContent = '';
 }
@@ -416,9 +436,17 @@ $('save_security').addEventListener('click', async () => {
     $('saved_security').textContent = 'username required';
     return;
   }
+  const rememberSeconds = Number($('web_auth_remember_seconds').value);
+  if (!Number.isInteger(rememberSeconds) ||
+      rememberSeconds < 1 || rememberSeconds > 31536000) {
+    $('saved_security').textContent =
+      'duration must be 1-31536000 seconds';
+    return;
+  }
   const body = {
     web_auth_required: $('web_auth_required').checked ? 1 : 0,
     web_auth_username: username,
+    web_auth_remember_seconds: rememberSeconds,
   };
   const pw = $('web_auth_password').value;
   if (pw) body.web_auth_password = pw;
@@ -429,13 +457,25 @@ $('save_security').addEventListener('click', async () => {
   });
   if (r.ok) {
     $('web_auth_password').value = '';
-    $('saved_security').textContent = body.web_auth_required
-      ? 'saved; reload may prompt for credentials'
-      : 'saved';
+    $('saved_security').textContent = 'saved';
+    const authState = await (await fetch('/api/auth/status')).json();
+    if (authState.required && !authState.authenticated) {
+      location.replace('/login');
+      return;
+    }
     setTimeout(() => $('saved_security').textContent = '', 3500);
   } else {
     $('saved_security').textContent = 'save failed';
   }
+});
+$('logout').addEventListener('click', async () => {
+  await fetch('/api/auth/logout', {method: 'POST'});
+  location.replace('/login');
+});
+$('revoke_sessions').addEventListener('click', async () => {
+  if (!confirm('Sign out every trusted device?')) return;
+  const r = await fetch('/api/auth/revoke', {method: 'POST'});
+  if (r.ok) location.replace('/login');
 });
 document.querySelector('nav button[data-tab=security]').addEventListener('click', loadSecurity);
 

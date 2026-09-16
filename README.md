@@ -296,8 +296,11 @@ last press to reduce flash wear.
 Reachable at `http://<hostname>.local/` once WiFi is up. A single-page
 app (embedded in firmware via `EMBED_TXTFILES`) provides tabs for
 Display, Alarms, Presets, Location, Weather, WiFi, Advanced and
-Firmware. All JSON endpoints are open on the LAN; only the firmware-
-upload endpoints require HTTP Basic auth.
+Firmware. Settings authentication is optional. When enabled, the web UI
+uses a signed `HttpOnly`, `SameSite=Strict` cookie and can remember a
+browser across restarts; the lifetime for newly-issued remembered-device
+cookies is configurable in seconds on the Security tab and defaults to
+90 days. Firmware-upload endpoints continue to require HTTP Basic auth.
 
 ### Auto time zone / auto location
 
@@ -323,8 +326,13 @@ OpenWeatherMap fetch.
 | Path | Method | Purpose |
 | ---- | ------ | ------- |
 | `/`                | GET  | Single-page UI |
+| `/login`           | GET  | Settings login page when authentication is enabled |
 | `/app.css`, `/app.js` | GET | SPA assets (embedded) |
 | `/api/status`      | GET  | Live runtime flags, current time, mode, alarm state |
+| `/api/auth/status` | GET  | Whether authentication is required and the request is authenticated |
+| `/api/auth/login`  | POST | Validate credentials and issue a session or remembered-device cookie |
+| `/api/auth/logout` | POST | Expire the current browser's cookie |
+| `/api/auth/revoke` | POST | Rotate the signing key and sign out all trusted devices |
 | `/api/settings`    | GET / POST | Full persisted settings + `weather_field_catalog`; POST does a partial merge. POSTing `weather_fields` re-renders the scroll immediately. |
 | `/api/alarms`      | GET / POST | Array of 7 alarms |
 | `/api/presets`     | GET / POST | Array of 4 presets |
@@ -338,6 +346,10 @@ OpenWeatherMap fetch.
 | `/setup`           | GET  | Standalone WiFi setup page (also served at `/` while in AP mode) |
 | `/serverIndex`     | GET  | Firmware upload form (HTTP Basic auth) |
 | `/update`          | POST | OTA upload (HTTP Basic auth) |
+
+When settings authentication is enabled, protected API routes accept
+either the signed cookie or an explicit Basic Authorization header.
+Authenticated POST requests must also send `X-Clockbox-Request: 1`.
 
 ### Advanced tab
 
@@ -397,6 +409,8 @@ When enabled, the leftmost column of the display shows five status pixels:
 - A single versioned blob (`clockbox_settings_t`, see
   [main/settings.h](main/settings.h)) holds all runtime-configurable state,
   stored in NVS namespace `cbox` under key `cfg` and guarded by a CRC32.
+  The random trusted-device signing key is stored separately as `authkey`
+  in the same namespace so it can be rotated without rewriting settings.
 - Writes are debounced: any code path that mutates a field calls
   `settings_mark_dirty()`; a low-priority task flushes to flash 5 seconds
   after the last mutation, and only if the bytes actually differ from
@@ -405,13 +419,9 @@ When enabled, the leftmost column of the display shows five status pixels:
 - On bad magic / version / size / CRC the loader regenerates defaults from
   the Kconfig values - that is the only time the compile-time defaults
   are consulted at runtime.
-- The blob is versioned; a v1 -> v2 migration (adds the `wifi_nets[4]`
-  array), a v2 -> v3 migration (adds `hostname` and `owm_api_key`), and a
-  v3 -> v4 migration (adds the `weather_fields` scroll-field bitmask)
-  preserve user data (alarms, presets, location, color, WiFi, API key,
-  etc.) and seed each newly-introduced field from its Kconfig default
-  (or `CB_WX_DEFAULT_FIELDS` for the weather mask), so upgrading
-  firmware in place does not wipe configuration.
+- The blob is versioned. The currently-supported v5 and v6 layouts migrate
+  to v7 while preserving user data; v7 adds the remembered-device duration
+  and seeds it to 7,776,000 seconds.
 
 ## Next steps
 

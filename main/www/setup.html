@@ -63,7 +63,9 @@ $('scan_btn').addEventListener('click', async () => {
   const out = $('scan');
   out.textContent = 'Scanning...';
   try {
-    const r = await fetch('/api/wifi/scan', {method:'POST'});
+    const r = await fetch('/api/wifi/scan', {
+      method:'POST', headers:{'X-Clockbox-Request':'1'}
+    });
     const j = await r.json();
     out.innerHTML = '';
     (j.results || []).forEach(n => {
@@ -87,7 +89,10 @@ $('save_btn').addEventListener('click', async () => {
   }] };
   try {
     const r = await fetch('/api/wifi', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
+      method: 'POST', headers: {
+        'Content-Type':'application/json',
+        'X-Clockbox-Request':'1',
+      },
       body: JSON.stringify(body),
     });
     if (!r.ok) throw new Error('save failed');

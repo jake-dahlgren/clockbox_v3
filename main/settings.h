@@ -14,7 +14,7 @@
 #include "app_state.h"
 
 #define CB_SETTINGS_MAGIC      0x4342424F  // 'OBBC' little-endian -> "CBBO"
-#define CB_SETTINGS_VERSION    6
+#define CB_SETTINGS_VERSION    7
 #define CB_SETTINGS_EARLIEST_SUPPORTED_VERSION 5
 #define CB_NUM_ALARMS          7
 #define CB_NUM_PRESETS         4
@@ -33,6 +33,8 @@
 #define CB_WEB_AUTH_USER_LEN   33   // 32 chars + NUL
 #define CB_WEB_AUTH_PASS_MAX   64   // not persisted; only the SHA-256 is stored
 #define CB_WEB_AUTH_SHA256_LEN 32
+#define CB_WEB_AUTH_REMEMBER_DEFAULT_SECONDS 7776000u  // 90 days
+#define CB_WEB_AUTH_REMEMBER_MAX_SECONDS    31536000u  // 1 year
 
 // Bit positions for the configurable weather scroll fields. Values are
 // PERSISTED in the settings blob (weather_fields bitmask) and must remain
@@ -142,14 +144,19 @@ typedef struct {
     double   owm_lat;
     double   owm_lon;
 
-    // Added in v6. Optional HTTP Basic auth for STA-mode settings access.
-    // OTA endpoints always require this same credential pair. Only a
-    // SHA-256 of the password is persisted; the plaintext password is never
-    // stored in NVS or returned through the JSON API.
+    // Added in v6. Optional authentication for STA-mode settings access.
+    // OTA endpoints use this same credential pair with HTTP Basic auth.
+    // Only a SHA-256 of the password is persisted; the plaintext password
+    // is never stored in NVS or returned through the JSON API.
     uint8_t  web_auth_required;
     char     web_auth_username[CB_WEB_AUTH_USER_LEN];
     uint8_t  web_auth_password_sha256[CB_WEB_AUTH_SHA256_LEN];
     uint8_t  _pad4[2];        // align crc32 to 4 bytes
+
+    // Added in v7. Lifetime of newly-created "Remember this device"
+    // cookies. Existing cookies are intentionally unaffected when this
+    // value changes.
+    uint32_t web_auth_remember_seconds;
 
     uint32_t crc32;           // CRC32 over all preceding bytes
 } clockbox_settings_t;

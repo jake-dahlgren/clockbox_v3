@@ -6,6 +6,10 @@
 //   GET  /                  -> SPA (embedded www/index.html)
 //   GET  /app.css|/app.js   -> embedded static assets
 //   GET  /api/status        -> live runtime flags + time/mode (JSON)
+//   GET  /api/auth/status   -> auth-required/authenticated state
+//   POST /api/auth/login    -> issue session/trusted-device cookie
+//   POST /api/auth/logout   -> expire this browser's cookie
+//   POST /api/auth/revoke   -> invalidate every issued cookie
 //   GET  /api/settings      -> full persisted settings (JSON; optional auth)
 //   POST /api/settings      -> partial merge (JSON body; optional auth)
 //   GET  /api/alarms        -> {alarms:[...]}
@@ -19,12 +23,13 @@
 //
 // Settings writes mark the in-RAM blob dirty; settings.c flushes to NVS
 // after a 5 s debounce. Firmware upload endpoints always require HTTP
-// Basic auth. The settings/config API and STA-mode SPA can also require
-// that same credential pair when enabled from the Security tab.
+// Basic auth. The settings/config API and STA-mode SPA can optionally use
+// the same credential pair to obtain a signed trusted-device cookie.
 
 #include "web_ota.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,12 +41,16 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_random.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
 #include "mdns.h"
+#include "nvs.h"
 #include "sdkconfig.h"
 #include "settings.h"
 #include "time_sync.h"
@@ -61,6 +70,8 @@ extern const char app_js_start[]     asm("_binary_app_js_start");
 extern const char app_js_end[]       asm("_binary_app_js_end");
 extern const char setup_html_start[] asm("_binary_setup_html_start");
 extern const char setup_html_end[]   asm("_binary_setup_html_end");
+extern const char login_html_start[] asm("_binary_login_html_start");
+extern const char login_html_end[]   asm("_binary_login_html_end");
 
 // ---------------------------------------------------------------------------
 // US time-zone table for the location tab.
@@ -155,6 +166,57 @@ static bool auth_password_valid(const char *password)
     return strlen(password) <= CB_WEB_AUTH_PASS_MAX;
 }
 
+#define AUTH_NVS_NAMESPACE "cbox"
+#define AUTH_NVS_KEY       "authkey"
+#define AUTH_COOKIE_NAME   "clockbox_auth"
+#define AUTH_SECRET_LEN    32
+#define AUTH_TOKEN_MAX     128
+#define AUTH_MIN_EPOCH     1700000000LL
+
+static uint8_t  s_auth_secret[AUTH_SECRET_LEN];
+static bool     s_auth_secret_ready;
+static unsigned s_login_failures;
+static int64_t  s_login_retry_at_us;
+
+static bool auth_store_new_secret(void)
+{
+    esp_fill_random(s_auth_secret, sizeof(s_auth_secret));
+    s_auth_secret_ready = true;
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(AUTH_NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, AUTH_NVS_KEY, s_auth_secret,
+                           sizeof(s_auth_secret));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "could not persist auth signing key: %s",
+                 esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static void auth_init(void)
+{
+    if (s_auth_secret_ready) return;
+
+    nvs_handle_t h;
+    size_t len = sizeof(s_auth_secret);
+    esp_err_t err = nvs_open(AUTH_NVS_NAMESPACE, NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(h, AUTH_NVS_KEY, s_auth_secret, &len);
+        nvs_close(h);
+    }
+    if (err == ESP_OK && len == sizeof(s_auth_secret)) {
+        s_auth_secret_ready = true;
+        return;
+    }
+    (void)auth_store_new_secret();
+}
+
 static const char *auth_expected_username(void)
 {
     const clockbox_settings_t *c = settings_get();
@@ -173,14 +235,29 @@ static void auth_expected_password_hash(uint8_t out[CB_WEB_AUTH_SHA256_LEN])
                              strlen(CONFIG_CLOCKBOX_OTA_PASSWORD), out);
 }
 
-static bool basic_auth_ok(httpd_req_t *req)
+static bool auth_credentials_match(const unsigned char *username,
+                                   size_t username_len,
+                                   const unsigned char *password,
+                                   size_t password_len)
+{
+    const char *expected_user = auth_expected_username();
+    if (strlen(expected_user) != username_len ||
+        memcmp(username, expected_user, username_len) != 0) {
+        return false;
+    }
+
+    uint8_t submitted_hash[CB_WEB_AUTH_SHA256_LEN];
+    uint8_t expected_hash[CB_WEB_AUTH_SHA256_LEN];
+    auth_hash_password_bytes(password, password_len, submitted_hash);
+    auth_expected_password_hash(expected_hash);
+    return auth_hash_equal(submitted_hash, expected_hash);
+}
+
+static bool basic_auth_credentials_ok(httpd_req_t *req)
 {
     // Expected header: "Authorization: Basic <base64(user:pass)>".
     char hdr[256];
     if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK) {
-        httpd_resp_set_status(req, "401 Unauthorized");
-        httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"clockbox\"");
-        httpd_resp_send(req, "auth required", HTTPD_RESP_USE_STRLEN);
         return false;
     }
 
@@ -203,33 +280,201 @@ static bool basic_auth_ok(httpd_req_t *req)
     const size_t user_len = (size_t)(sep - decoded);
     const size_t pass_len = decoded_len - user_len - 1;
 
-    const char *expected_user = auth_expected_username();
-    if (strlen(expected_user) != user_len ||
-        memcmp(decoded, expected_user, user_len) != 0) {
-        goto bad;
-    }
-
-    uint8_t submitted_hash[CB_WEB_AUTH_SHA256_LEN];
-    uint8_t expected_hash[CB_WEB_AUTH_SHA256_LEN];
-    auth_hash_password_bytes(sep + 1, pass_len, submitted_hash);
-    auth_expected_password_hash(expected_hash);
-
-    if (!auth_hash_equal(submitted_hash, expected_hash)) {
-        goto bad;
-    }
-    return true;
+    return auth_credentials_match(decoded, user_len, sep + 1, pass_len);
 
 bad:
+    return false;
+}
+
+static bool basic_auth_ok(httpd_req_t *req)
+{
+    if (basic_auth_credentials_ok(req)) return true;
     httpd_resp_set_status(req, "401 Unauthorized");
     httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"clockbox\"");
     httpd_resp_send(req, "bad auth", HTTPD_RESP_USE_STRLEN);
     return false;
 }
 
+static bool auth_token_mac(const char *payload,
+                           uint8_t out[CB_WEB_AUTH_SHA256_LEN])
+{
+    auth_init();
+    if (!s_auth_secret_ready) return false;
+
+    uint8_t material[256];
+    size_t payload_len = strlen(payload);
+    const char *username = auth_expected_username();
+    size_t username_len = strlen(username);
+    if (payload_len + 1 + username_len + 1 + CB_WEB_AUTH_SHA256_LEN >
+        sizeof(material)) {
+        return false;
+    }
+
+    size_t used = 0;
+    memcpy(material + used, payload, payload_len); used += payload_len;
+    material[used++] = 0;
+    memcpy(material + used, username, username_len); used += username_len;
+    material[used++] = 0;
+    auth_expected_password_hash(material + used);
+    used += CB_WEB_AUTH_SHA256_LEN;
+
+    const mbedtls_md_info_t *info =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    return info && mbedtls_md_hmac(info, s_auth_secret,
+                                   sizeof(s_auth_secret), material, used,
+                                   out) == 0;
+}
+
+static void auth_hex_encode(const uint8_t *src, size_t len, char *dst)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; ++i) {
+        dst[i * 2] = hex[src[i] >> 4];
+        dst[i * 2 + 1] = hex[src[i] & 0x0f];
+    }
+    dst[len * 2] = '\0';
+}
+
+static bool auth_hex_decode(const char *src, size_t len, uint8_t *dst)
+{
+    if ((len & 1) != 0) return false;
+    for (size_t i = 0; i < len / 2; ++i) {
+        if (!isxdigit((unsigned char)src[i * 2]) ||
+            !isxdigit((unsigned char)src[i * 2 + 1])) {
+            return false;
+        }
+        int hi = isdigit((unsigned char)src[i * 2])
+                   ? src[i * 2] - '0'
+                   : tolower((unsigned char)src[i * 2]) - 'a' + 10;
+        int lo = isdigit((unsigned char)src[i * 2 + 1])
+                   ? src[i * 2 + 1] - '0'
+                   : tolower((unsigned char)src[i * 2 + 1]) - 'a' + 10;
+        if (hi < 0 || hi > 15 || lo < 0 || lo > 15) return false;
+        dst[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static uint32_t auth_remember_seconds(void)
+{
+    uint32_t value = settings_get()->web_auth_remember_seconds;
+    if (value < 1 || value > CB_WEB_AUTH_REMEMBER_MAX_SECONDS) {
+        return CB_WEB_AUTH_REMEMBER_DEFAULT_SECONDS;
+    }
+    return value;
+}
+
+static bool auth_issue_token(char out[AUTH_TOKEN_MAX])
+{
+    time_t now = time(NULL);
+    if ((int64_t)now < AUTH_MIN_EPOCH) return false;
+    uint64_t nonce = 0;
+    esp_fill_random(&nonce, sizeof(nonce));
+    char payload[64];
+    int n = snprintf(payload, sizeof(payload), "v1.%" PRIu64 ".%016" PRIx64,
+                     (uint64_t)now + auth_remember_seconds(), nonce);
+    if (n <= 0 || n >= (int)sizeof(payload)) return false;
+
+    uint8_t mac[CB_WEB_AUTH_SHA256_LEN];
+    char mac_hex[CB_WEB_AUTH_SHA256_LEN * 2 + 1];
+    if (!auth_token_mac(payload, mac)) return false;
+    auth_hex_encode(mac, sizeof(mac), mac_hex);
+    n = snprintf(out, AUTH_TOKEN_MAX, "%s.%s", payload, mac_hex);
+    return n > 0 && n < AUTH_TOKEN_MAX;
+}
+
+static bool auth_cookie_value(httpd_req_t *req, char out[AUTH_TOKEN_MAX])
+{
+    char hdr[512];
+    if (httpd_req_get_hdr_value_str(req, "Cookie", hdr, sizeof(hdr)) != ESP_OK) {
+        return false;
+    }
+    const size_t name_len = strlen(AUTH_COOKIE_NAME);
+    const char *p = hdr;
+    while (*p) {
+        while (*p == ' ' || *p == ';') ++p;
+        const char *end = strchr(p, ';');
+        if (!end) end = p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == name_len &&
+            memcmp(p, AUTH_COOKIE_NAME, name_len) == 0) {
+            size_t len = (size_t)(end - eq - 1);
+            if (len == 0 || len >= AUTH_TOKEN_MAX) return false;
+            memcpy(out, eq + 1, len);
+            out[len] = '\0';
+            return true;
+        }
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+static bool auth_cookie_ok(httpd_req_t *req)
+{
+    char token[AUTH_TOKEN_MAX];
+    if (!auth_cookie_value(req, token)) return false;
+
+    char *mac_part = strrchr(token, '.');
+    if (!mac_part || strlen(mac_part + 1) != CB_WEB_AUTH_SHA256_LEN * 2) {
+        return false;
+    }
+    *mac_part++ = '\0';
+    if (strncmp(token, "v1.", 3) != 0) return false;
+    char *expiry_end = NULL;
+    uint64_t expiry = strtoull(token + 3, &expiry_end, 10);
+    time_t now = time(NULL);
+    if (!expiry_end || *expiry_end != '.' ||
+        (int64_t)now < AUTH_MIN_EPOCH || expiry <= (uint64_t)now) {
+        return false;
+    }
+    const char *nonce = expiry_end + 1;
+    if (strlen(nonce) != 16) return false;
+    for (const char *p = nonce; *p; ++p) {
+        if (!isxdigit((unsigned char)*p)) return false;
+    }
+
+    uint8_t submitted[CB_WEB_AUTH_SHA256_LEN];
+    uint8_t expected[CB_WEB_AUTH_SHA256_LEN];
+    if (!auth_hex_decode(mac_part, strlen(mac_part), submitted) ||
+        !auth_token_mac(token, expected)) {
+        return false;
+    }
+    return auth_hash_equal(submitted, expected);
+}
+
+static bool auth_has_request_marker(httpd_req_t *req)
+{
+    char value[8];
+    return httpd_req_get_hdr_value_str(req, "X-Clockbox-Request", value,
+                                       sizeof(value)) == ESP_OK &&
+           strcmp(value, "1") == 0;
+}
+
+static bool settings_credentials_ok(httpd_req_t *req)
+{
+    if (auth_cookie_ok(req)) return true;
+    return basic_auth_credentials_ok(req);
+}
+
 static bool settings_auth_ok(httpd_req_t *req)
 {
     if (!settings_get()->web_auth_required) return true;
-    return basic_auth_ok(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!settings_credentials_ok(req)) {
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"authentication required\"}",
+                        HTTPD_RESP_USE_STRLEN);
+        return false;
+    }
+    if (req->method != HTTP_GET && !auth_has_request_marker(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"error\":\"request marker required\"}",
+                        HTTPD_RESP_USE_STRLEN);
+        return false;
+    }
+    return true;
 }
 
 static bool setup_wifi_auth_ok(httpd_req_t *req)
@@ -332,6 +577,158 @@ static bool json_get_boolish(const cJSON *obj, const char *key, bool *out)
 }
 
 // ---------------------------------------------------------------------------
+// /api/auth/*
+// ---------------------------------------------------------------------------
+
+// ESP-IDF stores pointers passed to httpd_resp_set_hdr(); it does not copy
+// the strings. Keep the stack-backed cookie value alive by sending the
+// complete response from this same function.
+static esp_err_t auth_send_cookie_response(httpd_req_t *req,
+                                           const char *token,
+                                           bool remember,
+                                           bool success)
+{
+    char cookie[256];
+    if (token && token[0]) {
+        if (remember) {
+            snprintf(cookie, sizeof(cookie),
+                     AUTH_COOKIE_NAME "=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%" PRIu32,
+                     token, auth_remember_seconds());
+        } else {
+            snprintf(cookie, sizeof(cookie),
+                     AUTH_COOKIE_NAME "=%s; Path=/; HttpOnly; SameSite=Strict",
+                     token);
+        }
+    } else {
+        snprintf(cookie, sizeof(cookie),
+                 AUTH_COOKIE_NAME "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    }
+    esp_err_t err = httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "could not set auth cookie header: %s",
+                 esp_err_to_name(err));
+        httpd_resp_send_500(req);
+        return err;
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (success) return send_ok(req);
+
+    httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, "{\"error\":\"could not persist signing key\"}",
+                           HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t auth_status_get_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "required",
+                          settings_get()->web_auth_required != 0);
+    cJSON_AddBoolToObject(root, "authenticated",
+                          !settings_get()->web_auth_required ||
+                          auth_cookie_ok(req));
+    cJSON_AddNumberToObject(root, "remember_seconds",
+                            auth_remember_seconds());
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return send_json(req, root);
+}
+
+static esp_err_t auth_login_post_handler(httpd_req_t *req)
+{
+    if (!auth_has_request_marker(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_send(req, "request marker required",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < s_login_retry_at_us) {
+        uint32_t retry = (uint32_t)((s_login_retry_at_us - now_us +
+                                     999999) / 1000000);
+        char retry_text[12];
+        snprintf(retry_text, sizeof(retry_text), "%" PRIu32, retry);
+        httpd_resp_set_status(req, "429 Too Many Requests");
+        httpd_resp_set_hdr(req, "Retry-After", retry_text);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, "{\"error\":\"try again shortly\"}",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+
+    char *body = read_body(req, 512, NULL);
+    if (!body) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body");
+        return ESP_FAIL;
+    }
+    cJSON *root = cJSON_Parse(body);
+    free(body);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "json");
+        return ESP_FAIL;
+    }
+
+    const cJSON *juser = cJSON_GetObjectItemCaseSensitive(root, "username");
+    const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "password");
+    bool remember = false;
+    (void)json_get_boolish(root, "remember", &remember);
+    const char *username = cJSON_IsString(juser) && juser->valuestring
+                         ? juser->valuestring : "";
+    const char *password = cJSON_IsString(jpass) && jpass->valuestring
+                         ? jpass->valuestring : "";
+    bool valid = auth_credentials_match((const unsigned char *)username,
+                                        strlen(username),
+                                        (const unsigned char *)password,
+                                        strlen(password));
+    cJSON_Delete(root);
+
+    if (!valid) {
+        if (s_login_failures < 5) ++s_login_failures;
+        uint32_t delay_seconds = 1u << (s_login_failures - 1);
+        s_login_retry_at_us = now_us + (int64_t)delay_seconds * 1000000;
+        httpd_resp_set_status(req, "401 Unauthorized");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, "{\"error\":\"invalid credentials\"}",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+
+    s_login_failures = 0;
+    s_login_retry_at_us = 0;
+    if ((int64_t)time(NULL) < AUTH_MIN_EPOCH) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req,
+                               "{\"error\":\"clock not set yet; try again shortly\"}",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+    char token[AUTH_TOKEN_MAX];
+    if (!auth_issue_token(token)) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    return auth_send_cookie_response(req, token, remember, true);
+}
+
+static esp_err_t auth_logout_post_handler(httpd_req_t *req)
+{
+    if (!auth_has_request_marker(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_send(req, "request marker required",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+    return auth_send_cookie_response(req, NULL, false, true);
+}
+
+static esp_err_t auth_revoke_post_handler(httpd_req_t *req)
+{
+    if (!auth_has_request_marker(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_send(req, "request marker required",
+                               HTTPD_RESP_USE_STRLEN);
+    }
+    if (!settings_auth_ok(req)) return ESP_OK;
+    bool persisted = auth_store_new_secret();
+    return auth_send_cookie_response(req, NULL, false, persisted);
+}
+
+// ---------------------------------------------------------------------------
 // /api/status
 // ---------------------------------------------------------------------------
 
@@ -400,6 +797,8 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "weather_fields",   (double)c->weather_fields);
     cJSON_AddBoolToObject(root,   "web_auth_required", c->web_auth_required != 0);
     cJSON_AddStringToObject(root, "web_auth_username", auth_expected_username());
+    cJSON_AddNumberToObject(root, "web_auth_remember_seconds",
+                           c->web_auth_remember_seconds);
     // OWM API key is never returned to the client; only report whether
     // one is set so the UI can prompt accordingly.
     cJSON_AddBoolToObject(root,   "has_owm_api_key",  c->owm_api_key[0] != '\0');
@@ -453,6 +852,18 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
         cJSON_Delete(root);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                             "web_auth_password must be 1-64 chars");
+        return ESP_FAIL;
+    }
+    const cJSON *jremember =
+        cJSON_GetObjectItemCaseSensitive(root, "web_auth_remember_seconds");
+    if (cJSON_IsNumber(jremember) &&
+        (jremember->valuedouble < 1 ||
+         jremember->valuedouble > CB_WEB_AUTH_REMEMBER_MAX_SECONDS ||
+         jremember->valuedouble !=
+             (double)(uint32_t)jremember->valuedouble)) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "web_auth_remember_seconds must be 1-31536000");
         return ESP_FAIL;
     }
 
@@ -545,6 +956,9 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
                                  strlen(jauth_pw->valuestring),
                                  s->web_auth_password_sha256);
         memset(s->_pad4, 0, sizeof(s->_pad4));
+    }
+    if (cJSON_IsNumber(jremember)) {
+        s->web_auth_remember_seconds = (uint32_t)jremember->valuedouble;
     }
 
     // weather_fields: bitmask of cb_wx_bit_t entries. Accept as a JSON
@@ -923,13 +1337,39 @@ static esp_err_t root_get(httpd_req_t *req)
         return send_static(req, "text/html; charset=utf-8",
                            setup_html_start, setup_html_end);
     }
-    if (!settings_auth_ok(req)) return ESP_OK;
+    if (settings_get()->web_auth_required &&
+        !auth_cookie_ok(req)) {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_send(req, NULL, 0);
+    }
 
     return send_static(req, "text/html; charset=utf-8",
                        index_html_start, index_html_end);
 }
+static esp_err_t login_get(httpd_req_t *req)
+{
+    if (g_state.wifi_ap_mode || !settings_get()->web_auth_required ||
+        auth_cookie_ok(req)) {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_send(req, NULL, 0);
+    }
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return send_static(req, "text/html; charset=utf-8",
+                       login_html_start, login_html_end);
+}
 static esp_err_t setup_get(httpd_req_t *req)
 {
+    if (!g_state.wifi_ap_mode && settings_get()->web_auth_required &&
+        !auth_cookie_ok(req)) {
+        httpd_resp_set_status(req, "302 Found");
+        httpd_resp_set_hdr(req, "Location", "/login");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return httpd_resp_send(req, NULL, 0);
+    }
     return send_static(req, "text/html; charset=utf-8",
                        setup_html_start, setup_html_end);
 }
@@ -1132,6 +1572,7 @@ static esp_err_t update_post(httpd_req_t *req)
 
 esp_err_t web_ota_start(void)
 {
+    auth_init();
     const char *hostname = settings_effective_hostname();
     if (mdns_init() == ESP_OK) {
         mdns_hostname_set(hostname);
@@ -1142,7 +1583,7 @@ esp_err_t web_ota_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 28;
 
     httpd_handle_t srv = NULL;
     esp_err_t err = httpd_start(&srv, &cfg);
@@ -1150,10 +1591,15 @@ esp_err_t web_ota_start(void)
 
     static const httpd_uri_t routes[] = {
         { .uri = "/",                  .method = HTTP_GET,  .handler = root_get },
+        { .uri = "/login",             .method = HTTP_GET,  .handler = login_get },
         { .uri = "/setup",             .method = HTTP_GET,  .handler = setup_get },
         { .uri = "/app.css",           .method = HTTP_GET,  .handler = css_get },
         { .uri = "/app.js",            .method = HTTP_GET,  .handler = js_get },
         { .uri = "/api/status",        .method = HTTP_GET,  .handler = status_get },
+        { .uri = "/api/auth/status",   .method = HTTP_GET,  .handler = auth_status_get_handler },
+        { .uri = "/api/auth/login",    .method = HTTP_POST, .handler = auth_login_post_handler },
+        { .uri = "/api/auth/logout",   .method = HTTP_POST, .handler = auth_logout_post_handler },
+        { .uri = "/api/auth/revoke",   .method = HTTP_POST, .handler = auth_revoke_post_handler },
         { .uri = "/api/settings",      .method = HTTP_GET,  .handler = settings_get_handler },
         { .uri = "/api/settings",      .method = HTTP_POST, .handler = settings_post_handler },
         { .uri = "/api/alarms",        .method = HTTP_GET,  .handler = alarms_get_handler },
